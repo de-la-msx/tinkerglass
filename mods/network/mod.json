@@ -43,6 +43,5 @@
     "footer": "Network", "pills": ["signal", "person"],
     "logs": [{ "label": "Network", "file": "network.log" }]
   },
-  "page": { "status": true },
-  "web": { "panel": "web/Panel.svelte" }
+  "page": { "status": true }
 }

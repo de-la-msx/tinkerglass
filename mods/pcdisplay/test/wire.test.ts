@@ -14,7 +14,7 @@ const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const TMP = tmpDir("wire-");
 let bridge: ChildProcess | undefined;
 after(async () => { await killAll([bridge]); rmSync(TMP, { recursive: true, force: true }); });
-const hasCc = spawnSync("gcc", ["--version"]).status === 0;
+const hasCc = process.platform === "linux" && spawnSync("gcc", ["--version"]).status === 0;
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 
 // the expected bytes come from Google's protobuf encoder run on eyepiece-rpc.proto
@@ -62,7 +62,7 @@ async function freePort(): Promise<number> {
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-test("the bridge answers the panel's codec: Info, Configure acknowledged, Video shown", { skip: !hasCc && "no gcc", timeout: 60_000 }, async () => {
+test("the bridge answers the panel's codec: Info, Configure acknowledged, Video shown", { skip: !hasCc && "needs Linux and gcc", timeout: 60_000 }, async () => {
   execFileSync(join(REPO, "mods/pcdisplay/bridge/build.sh"), [TMP], { stdio: "ignore" });
   const port = await freePort();
   // -N: null decoder (every access unit is "shown"), -H: no head tracking, -1: one client

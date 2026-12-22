@@ -116,7 +116,7 @@ test("an object whose header changed while it compiled never replaces the shared
   const dir = tmpDir("tg-objcache-");
   try {
     const wrap = join(dir, "cc");
-    writeFileSync(wrap, `#!/bin/sh\n${cc} "$@" || exit\nif [ -f ${dir}/edit ]; then rm ${dir}/edit; printf '#define V 2\\n' > ${dir}/v.h\n` +
+    writeFileSync(wrap, `#!/bin/sh\n${cc} "$@" || exit\nif [ -f ${dir}/edit ]; then sleep 0.02; printf '#define V 2\\n' > ${dir}/v.h || exit; rm ${dir}/edit || exit\n` +
       `while [ ! -f ${dir}/go ]; do sleep 0.01; done; fi\n`);
     chmodSync(wrap, 0o755);
     writeFileSync(join(dir, "v.h"), "#define V 1\n");

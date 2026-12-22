@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tinkerglass.org/contract/release.schema.json",
   "title": "tinkerglass mod release.json",
-  "description": "Metadata in a standalone mod archive. Runtime validation also checks SDK compatibility, archive contents, paths, hashes, sizes and relationships between the manifest and files. Unknown properties remain allowed.",
+  "description": "Metadata in a standalone mod archive. Runtime validation also checks SDK compatibility, device files, screenshots listed by manifest.images, paths, hashes, sizes and relationships between the manifest and archive contents. Unknown properties remain allowed.",
   "type": "object",
   "required": ["schema", "sdk", "manifest", "files"],
   "properties": {

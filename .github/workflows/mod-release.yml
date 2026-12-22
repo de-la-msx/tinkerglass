@@ -1,0 +1,103 @@
+name: Build mod release
+on:
+  workflow_call:
+    inputs:
+      mod-proxy:
+        description: mod proxy base URL to announce the release to (POST /repos/github.com/<repository>/-/releases/<tag>)
+        type: string
+        default: "https://api.tinkerglass.org"
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: mod
+          persist-credentials: false
+      - name: Require reusable workflow identity
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ -z "$WORKFLOW_REPOSITORY" ] || [ -z "$WORKFLOW_SHA" ]; then
+            echo "::error::Reusable workflow repository and commit are required"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 12.23.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: platform/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: platform
+      - name: Verify mod and release tag
+        working-directory: platform
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs';
+          import { prerelease } from 'semver';
+          import { validateManifest } from './host/core/src/mod/manifest.ts';
+          const mod = validateManifest(JSON.parse(readFileSync('../mod/mod.json', 'utf8')));
+          if (mod.schema !== 3) throw new Error('external mods require manifest schema 3');
+          if (process.env.GITHUB_REF_TYPE !== 'tag')
+            throw new Error(`releases are built from a tag, but this run is on ${process.env.GITHUB_REF_TYPE} ${process.env.GITHUB_REF_NAME}`);
+          if (prerelease(mod.version))
+            throw new Error(`version ${mod.version} in mod.json is a prerelease; releases need a plain version such as 1.2.3`);
+          if (process.env.GITHUB_REF_NAME !== `v${mod.version}`)
+            throw new Error(`tag ${process.env.GITHUB_REF_NAME} does not match version ${mod.version} in mod.json: ` +
+              `tag the release v${mod.version}, or change "version" in mod.json to match the tag`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `id=${mod.id}\npanel=${!!mod.web?.panel}\n`);
+          NODE
+        id: mod
+      - name: Build panel
+        if: steps.mod.outputs.panel == 'true'
+        working-directory: platform
+        run: pnpm tg dev panel --dir=../mod
+      - name: Build mod release
+        working-directory: platform
+        env:
+          MOD_ID: ${{ steps.mod.outputs.id }}
+          HAS_PANEL: ${{ steps.mod.outputs.panel }}
+        run: |
+          if [ "$HAS_PANEL" = true ]; then
+            pnpm tg dev pack --dir=../mod --panel="out/panels/$MOD_ID"
+          else
+            pnpm tg dev pack --dir=../mod
+          fi
+      - name: Attest mod provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: platform/out/tinkerglass-mod*.zip
+      - name: Publish release
+        working-directory: platform
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/tinkerglass-mod*.zip --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+      - name: Announce release to the mod proxy
+        if: inputs.mod-proxy != ''
+        env:
+          MOD_PROXY: ${{ inputs.mod-proxy }}
+        run: |
+          body=$(mktemp)
+          rc=0
+          code=$(curl -sS --fail-with-body --max-time 30 --retry 3 --retry-all-errors -X POST \
+            -o "$body" -w '%{http_code}' \
+            "${MOD_PROXY%/}/repos/github.com/$GITHUB_REPOSITORY/-/releases/$GITHUB_REF_NAME") || rc=$?
+          cat "$body"
+          printf '\nmod proxy: HTTP %s\n' "$code"
+          rm -f "$body"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          case "$code" in 2??) ;; *) exit 1 ;; esac

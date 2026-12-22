@@ -53,6 +53,10 @@ static const char *dir_name(const char *mod) {
     return strncmp(mod, "core.", 5) == 0 ? mod + 5 : mod;
 }
 
+/* Flat /vendor backend (Goggles N3): the install directory is under /data instead of the versioned
+ * /vendor/tinkerglass/current; tgd passes it in TG_CURRENT_DIR there (tgc_current_dir). */
+static const char *current_dir(void) { return tgc_current_dir(); }
+
 static int host_path_for(const char *mod_id, int kind, const char *mod, char *out, int outlen) {
     const char *m = mod ? mod : mod_id;
     char abs[TGC_PATH_MAX];
@@ -61,8 +65,8 @@ static int host_path_for(const char *mod_id, int kind, const char *mod, char *ou
     case TG_PATH_KIND_DATA: snprintf(abs, sizeof abs, "%s/%s", TG_PATH_DATA, dir_name(m)); break;
     case TG_PATH_KIND_CONFIG: snprintf(abs, sizeof abs, "%s/%s.conf", TG_PATH_CONFIG, m); break;
     case TG_PATH_KIND_FILES:
-        if (!strncmp(m, "core.", 5)) snprintf(abs, sizeof abs, "%s/core", TG_PATH_CURRENT);
-        else snprintf(abs, sizeof abs, "%s/mods/%s", TG_PATH_CURRENT, m);
+        if (!strncmp(m, "core.", 5)) snprintf(abs, sizeof abs, "%s/core", current_dir());
+        else snprintf(abs, sizeof abs, "%s/mods/%s", current_dir(), m);
         break;
     default: return -1;
     }
@@ -74,17 +78,29 @@ static int host_cfg_for(const char *mod_id, const char *mod, const char *key, ch
     return outlen > 0 ? tgc_cfg_get(mod ? mod : mod_id, key, out, (size_t)outlen) : -1;
 }
 
+static int host_cfg_many_for(const char *mod_id, const char *mod, int count,
+                             const char *const *keys, char *const *out, int outlen) {
+    return outlen > 0 ? tgc_cfg_get_many(mod ? mod : mod_id, count, keys, out, (size_t)outlen) : -1;
+}
+
 /* Per-module trampolines: tg_host has no context pointer, so each module's
  * table gets functions that know its index. */
 #define TRAMP(i) \
     static int path_##i(int k, const char *m, char *o, int n) { return host_path_for(g_ids[i], k, m, o, n); } \
-    static int cfg_##i(const char *m, const char *key, char *o, int n) { return host_cfg_for(g_ids[i], m, key, o, n); }
+    static int cfg_##i(const char *m, const char *key, char *o, int n) { return host_cfg_for(g_ids[i], m, key, o, n); } \
+    static int cfg_many_##i(const char *m, int c, const char *const *k, char *const *o, int n) { \
+        return host_cfg_many_for(g_ids[i], m, c, k, o, n); \
+    }
 TRAMP(0) TRAMP(1) TRAMP(2) TRAMP(3) TRAMP(4) TRAMP(5) TRAMP(6) TRAMP(7)
 TRAMP(8) TRAMP(9) TRAMP(10) TRAMP(11) TRAMP(12) TRAMP(13) TRAMP(14) TRAMP(15)
 TRAMP(16) TRAMP(17) TRAMP(18) TRAMP(19) TRAMP(20) TRAMP(21) TRAMP(22) TRAMP(23)
 TRAMP(24) TRAMP(25) TRAMP(26) TRAMP(27) TRAMP(28) TRAMP(29) TRAMP(30) TRAMP(31)
-#define T(i) { path_##i, cfg_##i }
-static const struct { int (*path)(int, const char *, char *, int); int (*cfg)(const char *, const char *, char *, int); }
+#define T(i) { path_##i, cfg_##i, cfg_many_##i }
+static const struct {
+    int (*path)(int, const char *, char *, int);
+    int (*cfg)(const char *, const char *, char *, int);
+    int (*cfg_many)(const char *, int, const char *const *, char *const *, int);
+}
     g_tramp[MAX_MODS] = { T(0), T(1), T(2), T(3), T(4), T(5), T(6), T(7), T(8), T(9), T(10), T(11), T(12), T(13),
                           T(14), T(15), T(16), T(17), T(18), T(19), T(20), T(21), T(22), T(23), T(24), T(25),
                           T(26), T(27), T(28), T(29), T(30), T(31) };
@@ -159,8 +175,7 @@ static int health_running(long frames) { return g_loaded == g_expected && frames
 
 static void health_report(const char *path, int t, long frames, int last) {
     char line[200];
-    snprintf(line, sizeof line, "pid=%d loaded=%d expected=%d frames=%ld t=%d\n", (int)getpid(), g_loaded,
-             g_expected, frames, t);
+    snprintf(line, sizeof line, TGC_HEALTH_FMT "\n", (int)getpid(), g_loaded, g_expected, frames, t);
     tgc_write_str(path, line);
     if (last) tgc_log('I', "loader", "health at %d s: loaded %d/%d, frames %ld", t, g_loaded, g_expected, frames);
 }
@@ -189,6 +204,8 @@ static void *health_thread(void *arg) {
 
 typedef void (*changed_fn)(int what);
 static changed_fn g_changed[MAX_MODS];
+/* Preserve pre-init revisions so a commit during init is delivered after watcher startup. */
+static long long g_init_conf[MAX_MODS], g_init_data[MAX_MODS];
 
 /* what identifies a file's or directory's state: a rename, a write or a removal changes it */
 static long long stamp_of(const char *path) {
@@ -207,10 +224,8 @@ static void *watch_thread(void *arg) {
     char p[TGC_PATH_MAX];
     for (int i = 0; i < MAX_MODS; i++) {
         if (!g_changed[i]) continue;
-        host_path_for(g_ids[i], TG_PATH_KIND_CONFIG, NULL, p, sizeof p);
-        conf[i] = stamp_of(p);
-        host_path_for(g_ids[i], TG_PATH_KIND_DATA, NULL, p, sizeof p);
-        data[i] = stamp_of(p);
+        conf[i] = g_init_conf[i];
+        data[i] = g_init_data[i];
     }
     for (;;) {
         tgc_sleep_ms(500);
@@ -269,10 +284,18 @@ static void init_module(const char *path, int idx) {
     hh->mod_id = g_ids[idx];
     hh->log = host_log;
     hh->cfg_get = g_tramp[idx].cfg;
+    hh->cfg_get_many = g_tramp[idx].cfg_many;
     g_changed[idx] = (changed_fn)dlsym(h, "tg_mod_changed");
     hh->path = g_tramp[idx].path;
     hh->service_register = svc_register;
     hh->service_get = svc_get;
+    if (g_changed[idx]) {
+        char p[TGC_PATH_MAX];
+        host_path_for(g_ids[idx], TG_PATH_KIND_CONFIG, NULL, p, sizeof p);
+        g_init_conf[idx] = stamp_of(p);
+        host_path_for(g_ids[idx], TG_PATH_KIND_DATA, NULL, p, sizeof p);
+        g_init_data[idx] = stamp_of(p);
+    }
     int rc = init(hh);
     if (rc < 0) { tgc_log('E', "loader", "%s: init failed (%d)", id, rc); g_changed[idx] = NULL; return; }
     g_loaded++;
@@ -291,10 +314,22 @@ __attribute__((constructor)) static void tg_loader_init(void) {
     snprintf(list, sizeof list, "%s", pl ? pl : "");
     tgc_log('I', "loader", "SDK %s, %d module(s) expected", TG_SDK_VERSION, g_expected);
 
+    /* The loader itself is the first LD_PRELOAD entry and must not be probed as a
+     * module. TG_FILE_LOADER names the versioned layout's file; the flat N3 layout
+     * loads it as /vendor/tg_loader.so, so also compare against the file the linker
+     * actually loaded us from (dladdr). */
+    Dl_info self;
+    int have_self = dladdr((void *)&tg_loader_init, &self) && self.dli_fname;
+
     int idx = 0;
     char *save = NULL;
     for (char *p = strtok_r(list, ": ", &save); p; p = strtok_r(NULL, ": ", &save)) {
         if (strstr(p, TG_FILE_LOADER)) continue;
+        if (have_self) {
+            const char *a = strrchr(p, '/'), *b = strrchr(self.dli_fname, '/');
+            a = a ? a + 1 : p; b = b ? b + 1 : self.dli_fname;
+            if (!strcmp(a, b)) continue;
+        }
         if (idx >= MAX_MODS) { tgc_log('E', "loader", "too many modules"); break; }
         init_module(p, idx++);
     }

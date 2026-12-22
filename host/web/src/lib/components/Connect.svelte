@@ -3,6 +3,7 @@
   // click is asked for only when the browser needs a fresh permission for the ADB device.
   import { app, type ConnectStage } from "#web/app.svelte.ts";
   import Icon from "./Icon.svelte";
+  import UsbClaimNote from "./UsbClaimNote.svelte";
 
   const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
   const mobile = /iPhone|iPad|iPod|Android/.test(ua);
@@ -30,7 +31,7 @@
       <Icon name="unlink" />
       <strong>Disconnected</strong>
       <span>This page let go of the USB connection, nothing else. Nothing on the goggles changed: the mods, start at
-        power-on and every setting are as they were. Other programs (adb, ./tg, eyepiece-pc) can use the connection now.
+        power-on and every setting are as they were. Other programs (adb, tg, eyepiece-pc) can use the connection now.
         Connect again any time.</span>
     </div>
   {/if}
@@ -64,26 +65,7 @@
     {/if}
   </div>
 
-  {#if app.claimError !== null && !connecting}
-    <div class="note bad" role="alert">
-      <Icon name="alert" />
-      <strong>Could not access the goggles over USB</strong>
-      {#if app.claimError}<span class="small muted">{app.claimError}</span>{/if}
-      <ul class="claim-list small">
-        {#if !mobile}
-          <li><strong>Windows:</strong> Interface 4 needs the <b>WinUSB</b> driver. Open <a href="https://zadig.akeo.ie" target="_blank" rel="noopener">Zadig</a>,
-            <b>Options → List All Devices</b>, select <b>BULK Interface (Interface 4)</b> (<code>2CA3 0020 04</code>), choose <b>WinUSB</b>, click <b>Replace Driver</b>, then replug.
-            Also close DJI Assistant, any running <code>adb</code> (<code>adb kill-server</code>), or another tab using the goggles.</li>
-          <li><strong>Linux:</strong> Run these two commands, then replug the goggles:
-            <pre class="cmd">echo 'SUBSYSTEM=="usb", ATTR&#123;idVendor&#125;=="2ca3", MODE="0660", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/51-dji-goggles.rules
-sudo udevadm control --reload</pre></li>
-        {:else}
-          <li>Another app on this phone may be holding the USB connection, or USB access was denied. Unplug and replug the goggles and try again.</li>
-        {/if}
-      </ul>
-      <div><button class="link" onclick={() => (app.claimError = null)}>Dismiss</button></div>
-    </div>
-  {/if}
+  {#if app.claimError !== null && !connecting}<UsbClaimNote />{/if}
 
   {#if !connecting}
     <div class="help">
@@ -133,8 +115,6 @@ sudo udevadm control --reload</pre>
   @keyframes spin { to { transform: rotate(360deg); } }
   .help { display: grid; gap: 4px; border-top: 1px solid var(--line); padding-top: 12px; }
   .help p { padding: 6px 0 4px; }
-  .claim-list { margin: 4px 0 0; padding-left: 18px; display: grid; gap: 6px; min-width: 0; }
-  .claim-list li { min-width: 0; }
   .cmd { margin: 6px 0 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
   @media (max-width: 600px) { .connect { padding: 20px; } .connect .big { width: 100%; } }
 </style>

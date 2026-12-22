@@ -1,99 +1,65 @@
-<script module lang="ts">
-  /** The settings this panel shows itself; the mod card's form leaves them out. */
-  export const handles = ["picture"];
-</script>
-
 <script lang="ts">
   // Background panel: one tile per background, the chosen one marked; a click chooses it and the
   // goggles show it at once. The presets show their real pictures (the shipped JPEGs, bundled in
   // the site); "Custom" shows your uploaded picture, or asks for one: a picked picture is
-  // converted to a 1920×1080 JPEG in the browser, uploaded and chosen. DJI's tile shows the stock
-  // picture read from the goggles.
-  import { app } from "#web/app.svelte.ts";
-  import { dataPath } from "#core/goggles.ts";
-  import type { Manifest } from "#core/mod/manifest.ts";
+  // converted to a 1920×1080 JPEG in the browser, uploaded and chosen.
+  import { onDestroy } from "svelte";
+  import type { PanelClient } from "#tg/panel";
   import { toScreenJpeg } from "./image.ts";
 
   const MINE = "My picture", STOCK = "DJI picture";
-  const FILE = "background_disconnect.jpg";
-  const STOCK_PATH = "/system/etc/extern_bitmap/background_disconnect.jpg";
 
   // the presets' pictures (assets/<name in lower case>.jpg, 60–170 KB each), by file name
   const pictures = import.meta.glob("../assets/*.jpg", { eager: true, query: "?url", import: "default" }) as Record<string, string>;
   const pictureOf = (name: string) => pictures[`../assets/${name.toLowerCase()}.jpg`];
 
-  let { manifest }: { manifest: Manifest } = $props();
+  let { client }: { client: PanelClient } = $props();
+  const manifest = client.manifest;
 
   let chosen = $state<string | null>(null);
   let mine = $state<string | null>(null);     // object URL of the uploaded picture, null: none
-  let stock = $state<string | null>(null);    // object URL of DJI's picture
   let file = $state<File | null>(null);       // the picture picked in this visit (fill/fit redo it)
   let fit = $state<"cover" | "contain">("cover");
   let working = $state(false);
   let input: HTMLInputElement | undefined = $state();
+  let error = $state("");
 
   const presets = $derived((manifest.config?.picture.options ?? []).filter((o) => pictureOf(o)));
-  const minePath = dataPath("background", FILE);
-  // A live setting (this picture is one) can be written while an install's final check still runs:
-  // the mods already run and the write touches no /vendor file. A click in that window used to be
-  // ignored without a word (the tiles looked enabled), right after a fresh install.
-  const locked = $derived(working || (!!app.busy && !app.finalCheck));
+  const locked = $derived(working);
 
   const toUrl = (bytes: Uint8Array) => URL.createObjectURL(new Blob([bytes as BlobPart], { type: "image/jpeg" }));
   function setMine(url: string | null) { if (mine) URL.revokeObjectURL(mine); mine = url; }
 
-  // the current choice; read again when the settings changed anywhere (the goggles' menu too)
-  $effect(() => {
-    const g = app.g;
-    void app.configTick;
-    void app.status;
-    if (!g) return;
-    g.getConfig("background").then((c) => { chosen = c.picture ?? String(manifest.config?.picture.default ?? ""); }, () => {});
-  });
-
-  // the uploaded picture and DJI's, read from the goggles once per connection
-  $effect(() => {
-    const g = app.g;
-    if (!g) return;
-    let live = true;
-    const pull = async (path: string) => {
-      const b = await g.readFile(path);
-      return b?.length ? toUrl(b) : null;
-    };
-    pull(minePath).then((u) => { if (live) setMine(u); else if (u) URL.revokeObjectURL(u); }, () => {});
-    pull(STOCK_PATH).then((u) => { if (live) stock = u; else if (u) URL.revokeObjectURL(u); }, () => {});
-    return () => {
-      live = false;
-      setMine(null);
-      if (stock) URL.revokeObjectURL(stock);
-      stock = null;
-    };
-  });
-
-  /** no way to the goggles: say so instead of ignoring the click */
-  function notConnected() {
-    app.error = "Not connected to the goggles: connect again (reload the page if that fails), then change the background.";
-  }
+  let alive = true;
+  const refresh = async () => {
+    try {
+      const config = await client.getConfig();
+      if (alive && !working) chosen = config.picture ?? String(manifest.config?.picture.default ?? "");
+    } catch (e) { if (alive) error = e instanceof Error ? e.message : String(e); }
+  };
+  void refresh();
+  void client.readData("image").then((bytes) => {
+    if (alive && bytes?.length) setMine(toUrl(bytes));
+  }, (e) => { if (alive) error = e instanceof Error ? e.message : String(e); });
+  const poll = setInterval(() => void refresh(), 5000);
+  onDestroy(() => { alive = false; clearInterval(poll); setMine(null); });
 
   async function choose(name: string) {
-    if (!app.g) { notConnected(); return; }
     if (chosen === name) return;
-    await app.setConfig("background", { picture: name });
-    if (!app.error) chosen = name;
+    try { await client.setConfig({ picture: name }); chosen = name; error = ""; }
+    catch (e) { error = e instanceof Error ? e.message : String(e); }
   }
 
   // upload first, then choose it: the mod never sees "My picture" without the picture
   async function upload(f: File) {
-    if (!app.g) { notConnected(); return; }
     working = true;
     try {
       const jpg = await toScreenJpeg(f, fit);
-      await app.setData("background", FILE, jpg);
-      if (app.error) return;
+      await client.writeData("image", jpg);
       setMine(toUrl(jpg));
       await choose(MINE);
     } catch (e) {
-      app.error = e instanceof Error ? e.message : String(e);
+      error = e instanceof Error ? e.message : String(e);
     } finally { working = false; }
   }
 
@@ -117,14 +83,14 @@
   }
 
   async function remove() {
-    if (!app.g) { notConnected(); return; }
     working = true;
     try {
-      await app.removeData("background", FILE);
+      await client.removeData("image");
       setMine(null);
       file = null;
       if (chosen === MINE) await choose(String(manifest.config?.picture.default ?? presets[0]));
-    } finally { working = false; }
+    } catch (e) { error = e instanceof Error ? e.message : String(e); }
+    finally { working = false; }
   }
 </script>
 
@@ -148,7 +114,7 @@
     </button>
     <button type="button" class="tile" class:on={chosen === STOCK} role="radio" aria-checked={chosen === STOCK}
       onclick={() => choose(STOCK)} disabled={locked}>
-      {#if stock}<img src={stock} alt="" width="1920" height="1080" />{:else}<span class="empty" aria-hidden="true"></span>{/if}
+      <span class="empty" aria-hidden="true"></span>
       <span class="small">DJI</span>
     </button>
   </div>
@@ -166,6 +132,7 @@
     </div>
   {/if}
   <p class="small muted">Shows on the goggles at once. Also chosen there: More → tinkerglass → Mods → Background.</p>
+  {#if error}<p class="small" role="alert">{error}</p>{/if}
 </div>
 
 <style>
@@ -177,7 +144,4 @@
   .empty { display: grid; place-items: center; border: 1px dashed var(--line-strong); color: var(--muted); font-size: 22px; box-sizing: border-box; }
   .acts { gap: 6px 14px; }
   .fit { display: inline-flex; gap: 10px; }
-  /* locked by an operation (a disabled control must look disabled: a click that does nothing
-     without a hint is what "the background could not be changed" looked like) */
-  button:disabled, .link:disabled, .fit input:disabled { opacity: 0.45; cursor: not-allowed; }
 </style>

@@ -4,7 +4,8 @@
  * A mod that runs inside dji_glasses is a shared library built against bionic
  * (Android NDK, API 28). It must:
  *   - declare itself with TG_MOD("<id>");
- *   - export `int tg_mod_init(const tg_host *host)`, called once by the loader,
+ *   - export `int tg_mod_init(const tg_host *host)` with default visibility (mods
+ *     build with -fvisibility=hidden), called once by the loader,
  *     in preload order, before dji_glasses' main();
  *   - not use constructors for setup (their order relative to the loader is not
  *     defined); do everything in tg_mod_init;
@@ -66,6 +67,11 @@ typedef struct tg_host {
      * get() returns NULL when the service is missing or its version is older. */
     int (*service_register)(const char *name, int version, const void *api);
     const void *(*service_get)(const char *name, int version);
+
+    /* Read several effective values from one config-file revision. Each output
+     * points to an outlen-byte buffer. Returns 0, or -1 if a key is unavailable. */
+    int (*cfg_get_many)(const char *mod, int count, const char *const *keys,
+                        char *const *out, int outlen);
 } tg_host;
 
 /* Every mod exports this. Return 0 on success, negative on failure (logged;

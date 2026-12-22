@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -6,13 +7,20 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <time.h>
 static int fake_create(pthread_t*,const pthread_attr_t*,void *(*)(void*),void*);
 static int fake_detach(pthread_t);
 static unsigned int fake_sleep(unsigned int s);
+static int fake_clock_gettime(clockid_t,struct timespec*);
+static int fake_nanosleep(const struct timespec*,struct timespec*);
 static int fake_open(const char *p,int flags,...);
 static ssize_t fake_read(int fd,void *b,size_t n);
 static ssize_t fake_write(int fd,const void *b,size_t n);
 static int fake_close(int fd);
+#define LC_OWNER_PREFIX "test-owner-"
+#define LC_ROOT "nonexistent-blackbox"
 #define sleep fake_sleep
 #define open fake_open
 #define read fake_read
@@ -20,69 +28,162 @@ static int fake_close(int fd);
 #define close fake_close
 #define pthread_create fake_create
 #define pthread_detach fake_detach
-#define posix_spawn fake_spawn
-#define waitpid fake_waitpid
+#define clock_gettime fake_clock_gettime
+#define nanosleep fake_nanosleep
 #include "../logcontrol.c"
 #undef pthread_create
 #undef pthread_detach
-#undef posix_spawn
-#undef waitpid
+#undef clock_gettime
+#undef nanosleep
 #undef sleep
 #undef open
 #undef read
 #undef write
 #undef close
-static int usb_calls=0, marker=1, clean_calls=0, scheduled=-1;
+#define N (sizeof targets/sizeof targets[0])
+static const tg_host *host;
+static unsigned mask;
+static int running[N], stops[N], starts[N], reject_start=-1, device_ok=1, marker=1, kernel_calls, icc_calls;
+static int alternate_request;
+static int64_t now_ms,stop_at[N],start_at[N];
+static int64_t event_at;
+static void (*event_fn)(void);
+static void event_in(int ms,void (*fn)(void)){assert(!event_fn);event_at=now_ms+ms;event_fn=fn;}
+
+static const char *kv[2]={"1\n","ENABLE\n"};
+static char cfgpath[PATH_MAX];
+static int clean_created,control_created;
+static void *(*clean_fn)(void*), *(*ctrl_fn)(void*);
+static void *clean_arg,*ctrl_arg;
 static int fake_create(pthread_t *tid,const pthread_attr_t*a,void *(*fn)(void*),void *arg){
-    (void)a;assert(fn==clean_worker);clean_job *j=arg;scheduled=j->request;++clean_calls;free(j);*tid=pthread_self();return 0;
+    (void)a;*tid=pthread_self();
+    if(fn==clean_worker){clean_fn=fn;clean_arg=arg;clean_created++;}
+    else{assert(fn==stop_worker);ctrl_fn=fn;ctrl_arg=arg;control_created++;}
+    return 0;
 }
 static int fake_detach(pthread_t t){(void)t;return 0;}
-static void complete_mock(void){clean_pending=0;}
-
-static const char *usb_live="live TinkerGlass USB",*usb_boot="Off";
-static char last_arg[64];
-int fake_spawn(pid_t *pid,const char *path,const posix_spawn_file_actions_t *fa,const posix_spawnattr_t *attrs,char *const argv[],char *const envp[]){(void)fa;(void)attrs;(void)envp;assert(!strcmp(path,"/vendor/tinkerglass/current/bin/tgd"));assert(!strcmp(argv[1],"usb"));strcpy(last_arg,argv[2]);usb_calls++;*pid=123;return 0;}
-pid_t fake_waitpid(pid_t pid,int *status,int options){(void)options;*status=0;return pid;}
-static int master=1, services=1, ktop=0, ddr=0, service_calls=0, kernel_calls=0, bad_write=0, bad_read=0;
-static const char *device="e3t_zv902", *perf="stopped", *values[2]={"1\n","ENABLE\n"};
-static unsigned int fake_sleep(unsigned int s){(void)s;return 0;}
-static int fake_open(const char *p,int flags,...){if(!strcmp(p,"/tmp/msx-logcontrol-v040.boot")){if(!marker){marker=1;return 12;}errno=EEXIST;return -1;}for(int i=0;i<2;i++) if(!strcmp(p,kernel_targets[i].path)){ if(bad_read&&!(flags&O_WRONLY)){errno=EACCES;return -1;} return i+10;} assert(0);return -1;}
-static ssize_t fake_read(int fd,void *b,size_t n){assert(fd==10||fd==11);size_t l=strlen(values[fd-10]);assert(l<=n);memcpy(b,values[fd-10],l);return l;}
-static ssize_t fake_write(int fd,const void *b,size_t n){assert(fd==10||fd==11);assert(n==1&&!memcmp(b,"0",1));kernel_calls++;if(bad_write){errno=EIO;return -1;}values[fd-10]=(fd==10?"0\n":"DISABLE\n");return 1;}
-static int fake_close(int fd){assert(fd==10||fd==11||fd==12);return 0;}
-int __system_property_set(const char *key,const char *value){assert(!strcmp(key,"ctl.stop"));assert(value);service_calls++;return 0;}
-int __system_property_get(const char *key,char *value){const char *v=!strcmp(key,"ro.product.device")?device:(!strcmp(key,"init.svc.sys_perf_log")?perf:"stopped");strcpy(value,v);return strlen(v);}
-static int cfg(const char *mod,const char *key,char *out,int n){(void)mod;assert(n>=2);if(!strcmp(key,"usb_mode")||!strcmp(key,"clean_request")){const char *v=!strcmp(key,"usb_mode")?usb_live:usb_boot;size_t l=strlen(v);assert(l<(size_t)n);strcpy(out,v);return l;}int v=!strcmp(key,"enabled")?master:(!strcmp(key,"stop_ktop")?ktop:(!strcmp(key,"stop_ddr_trace")?ddr:services));out[0]=v?'1':'0';out[1]=0;return 1;}
+static void pump_clean(void){assert(clean_fn);void *(*fn)(void*)=clean_fn;clean_fn=NULL;fn(clean_arg);}
+static void pump_controls(void){assert(ctrl_fn);void *(*fn)(void*)=ctrl_fn;ctrl_fn=NULL;fn(ctrl_arg);}
+static void settings(const char *clean){
+    FILE *f=fopen(cfgpath,"w");assert(f);fprintf(f,"clean_request=%s\nother=keep\n",clean);assert(!fclose(f));
+}
+static int cfg(const char *mod,const char *key,char *out,int n){
+    (void)mod;
+    for(size_t i=0;i<N;i++)if(!strcmp(key,targets[i].setting))return snprintf(out,n,"%d",!!(mask&(1u<<i)));
+    for(size_t i=0;i<2;i++)if(!strcmp(key,kernel_targets[i].setting))return snprintf(out,n,"%d",!!(mask&(1u<<(N+i))));
+    if(!strcmp(key,"disable_log_icc"))return snprintf(out,n,"%d",!!(mask&(1u<<(N+2))));
+    FILE *f=fopen(cfgpath,"r");if(!f)return -1;
+    char line[256];int rc=-1;size_t l=strlen(key);
+    while(fgets(line,sizeof line,f))if(!strncmp(line,key,l)&&line[l]=='='){
+        line[strcspn(line,"\r\n")]=0;rc=snprintf(out,n,"%s",line+l+1);break;
+    }
+    fclose(f);return rc;
+}
+static int path_cb(int kind,const char *m,char *out,int cap){(void)m;assert(kind==TG_PATH_KIND_CONFIG);return snprintf(out,cap,"%s",cfgpath);}
+static unsigned int fake_sleep(unsigned int s){now_ms+=1000*s;return 0;}
+static int fake_clock_gettime(clockid_t c,struct timespec *t){
+    assert(c==CLOCK_MONOTONIC);t->tv_sec=now_ms/1000;t->tv_nsec=(now_ms%1000)*1000000;return 0;
+}
+static int fake_nanosleep(const struct timespec *t,struct timespec *remaining){
+    (void)remaining;
+    int64_t end=now_ms+1000*t->tv_sec+t->tv_nsec/1000000;
+    if(event_fn&&event_at<=end){
+        now_ms=event_at;void(*fn)(void)=event_fn;event_fn=NULL;fn();errno=EINTR;return -1;
+    }
+    now_ms=end;
+    if(alternate_request){alternate_request=0;settings("Now");tg_mod_changed(TG_CHANGED_CONFIG);}
+    return 0;
+}
+static int fake_open(const char *p,int flags,...){
+    if(!strcmp(p,"/tmp/msx-logcontrol-v040.boot")){if(!marker){marker=1;return 10003;}errno=EEXIST;return -1;}
+    for(int i=0;i<2;i++)if(!strcmp(p,kernel_targets[i].path))return 10000+i;
+    if(!strcmp(p,"/proc/driver/icc"))return 10002;
+    if(flags&O_CREAT){va_list v;va_start(v,flags);mode_t mode=va_arg(v,int);va_end(v);return open(p,flags,mode);}
+    return open(p,flags);
+}
+static ssize_t fake_read(int fd,void *b,size_t n){
+    if(fd<10000)return read(fd,b,n);
+    const char *v=kv[fd-10000];
+    size_t l=strlen(v);assert(l<=n);memcpy(b,v,l);return l;
+}
+static ssize_t fake_write(int fd,const void *b,size_t n){
+    if(fd<10000)return write(fd,b,n);
+    if(fd==10002){assert(n==strlen("monitor stop")&&!memcmp(b,"monitor stop",n));icc_calls++;return n;}
+    assert(fd==10000||fd==10001);assert(n==1&&!memcmp(b,"0",1));kv[fd-10000]=fd==10000?"0\n":"DISABLE\n";kernel_calls++;return n;
+}
+static int fake_close(int fd){return fd>=10000?0:close(fd);}
+static int target_index(const char *v){for(size_t i=0;i<N;i++)if(!strcmp(v,targets[i].service))return i;return -1;}
+int __system_property_set(const char *key,const char *val){
+    int i=target_index(val);assert(i>=0);
+    if(!strcmp(key,"ctl.stop")){running[i]=0;stops[i]++;stop_at[i]=now_ms;return 0;}
+    assert(!strcmp(key,"ctl.start"));starts[i]++;start_at[i]=now_ms;
+    if(i==reject_start)return -1;
+    running[i]=1;return 0;
+}
+int __system_property_get(const char *key,char *out){
+    if(!strcmp(key,"ro.product.device"))return sprintf(out,"%s",device_ok?"e3t_zv902":"other");
+    assert(!strncmp(key,"init.svc.",9));int i=target_index(key+9);assert(i>=0);return sprintf(out,"%s",running[i]?"running":"stopped");
+}
+static void apply_now(void){apply_controls(host,mask,ALL_CONTROLS);}
+static void flip_back(void){mask=0;tg_mod_changed(TG_CHANGED_CONFIG);}
+static void add_second(void){mask|=2;tg_mod_changed(TG_CHANGED_CONFIG);}
+static void flip_on_again(void){mask=1;tg_mod_changed(TG_CHANGED_CONFIG);}
+static void bounce_off_then_on(void){mask=0;tg_mod_changed(TG_CHANGED_CONFIG);event_in(500,flip_on_again);}
+static void change_to_off(void){settings("Off");tg_mod_changed(TG_CHANGED_CONFIG);}
 static void logger(char level,const char *component,const char *fmt,...){(void)level;(void)component;(void)fmt;}
-static void reset(void){master=1;services=1;ktop=0;ddr=0;service_calls=0;kernel_calls=0;bad_write=0;bad_read=0;device="e3t_zv902";perf="stopped";values[0]="1\n";values[1]="ENABLE\n";}
-int main(void){tg_host h={.mod_id="msx_logcontrol",.cfg_get=cfg,.log=logger};
-reset();master=0;ktop=ddr=1;stop_worker(&h);assert(!service_calls&&!kernel_calls);
-reset();stop_worker(&h);assert(service_calls==8&&!kernel_calls);
-reset();ktop=ddr=1;stop_worker(&h);assert(service_calls==8&&kernel_calls==2&&!strcmp(values[0],"0\n")&&!strcmp(values[1],"DISABLE\n"));
-stop_kernel_tracing(&h);assert(kernel_calls==2);
-reset();ktop=1;stop_kernel_tracing(&h);assert(kernel_calls==1&&!strcmp(values[1],"ENABLE\n"));
-reset();ktop=ddr=1;device="other";stop_kernel_tracing(&h);assert(!kernel_calls);
-reset();ktop=ddr=1;perf="running";stop_kernel_tracing(&h);assert(!kernel_calls);
-reset();ktop=1;values[0]="unexpected\n";stop_kernel_tracing(&h);assert(!kernel_calls);
-reset();ddr=1;bad_write=1;stop_kernel_tracing(&h);assert(kernel_calls==1&&!strcmp(values[1],"ENABLE\n"));
-reset();ddr=1;bad_read=1;stop_kernel_tracing(&h);assert(!kernel_calls);
-reset();master=0;usb_live="live TinkerGlass USB";usb_boot="Off";assert(!tg_mod_init(&h)&&!usb_calls);
-tg_mod_changed(TG_CHANGED_CONFIG);assert(!usb_calls);
-usb_live="always DJI USB / OTG";tg_mod_changed(TG_CHANGED_CONFIG);assert(usb_calls==1&&!strcmp(last_arg,"mode-always-stock"));
-usb_live="live DJI USB / OTG";tg_mod_changed(TG_CHANGED_CONFIG);assert(usb_calls==2&&!strcmp(last_arg,"mode-live-stock"));
-tg_mod_changed(TG_CHANGED_CONFIG);assert(usb_calls==2);
-usb_live="live TinkerGlass USB";tg_mod_changed(TG_CHANGED_CONFIG);assert(usb_calls==3&&!strcmp(last_arg,"mode-live-tg"));
-usb_live="always TinkerGlass USB";tg_mod_changed(TG_CHANGED_CONFIG);assert(usb_calls==4&&!strcmp(last_arg,"mode-always-tg"));
-device="other";usb_live="live TinkerGlass USB";tg_mod_changed(TG_CHANGED_CONFIG);assert(usb_calls==4);
-puts("PASS: existing 8 services, kernel controls, unified USB menu.");
-device="e3t_zv902";master=0;usb_boot="After Each Start";tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_calls==0&&clean_choice(&h)==CLEAN_EACH);
-marker=0;assert(!tg_mod_init(&h)&&clean_calls==1&&scheduled==CLEAN_EACH);complete_mock();
-assert(!tg_mod_init(&h)&&clean_calls==1); /* reload is not a reboot */
-marker=0;assert(!tg_mod_init(&h)&&clean_calls==2&&scheduled==CLEAN_EACH);complete_mock();
-usb_boot="Off";tg_mod_changed(TG_CHANGED_CONFIG);marker=0;assert(!tg_mod_init(&h)&&clean_calls==2);
-usb_boot="After Next Start";tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_calls==2&&clean_choice(&h)==CLEAN_NEXT);
-marker=0;assert(!tg_mod_init(&h)&&clean_calls==3&&scheduled==CLEAN_NEXT);complete_mock();
-assert(!tg_mod_init(&h)&&clean_calls==3);
-usb_boot="Now";tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_calls==4&&scheduled==CLEAN_NOW);complete_mock();
-tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_calls==4);
-puts("PASS: recurring cleanup schedules only once per boot, one-shot next start, immediate and off.");}
+int main(void){
+    char dir[]="/tmp/lc051-fixture-XXXXXX";assert(mkdtemp(dir));assert(!chdir(dir));snprintf(cfgpath,sizeof cfgpath,"%s/settings",dir);
+    tg_host h={.mod_id="msx_logcontrol",.cfg_get=cfg,.path=path_cb,.log=logger};host=&h;
+    settings("Off");
+    for(size_t i=0;i<N;i++)running[i]=1;
+    assert(N==14);
+    apply_now();for(size_t i=0;i<N;i++)assert(!stops[i]&&!starts[i]);
+    for(size_t i=0;i<N;i++){
+        mask=1u<<i;apply_now();assert(!running[i]&&stops[i]==1&&owned(targets[i].service));
+        for(size_t j=0;j<N;j++)if(i!=j)assert(running[j]);
+        mask=0;apply_now();assert(running[i]&&starts[i]==1&&!owned(targets[i].service));
+    }
+    running[0]=0;mask=1;apply_now();mask=0;apply_now();assert(!running[0]&&starts[0]==1);running[0]=1;
+    mask=1;apply_now();mask=0;reject_start=0;apply_now();assert(owned(targets[0].service)&&!running[0]);
+    reject_start=-1;apply_now();assert(running[0]&&!owned(targets[0].service));
+    device_ok=0;mask=1;int old=stops[0];apply_now();assert(stops[0]==old);device_ok=1;
+    mask=1u<<N;apply_now();assert(kernel_calls==1&&!strcmp(kv[0],"0\n")&&!strcmp(kv[1],"ENABLE\n"));
+    mask=1u<<(N+1);apply_now();assert(kernel_calls==2&&!strcmp(kv[1],"DISABLE\n"));
+    mask=1u<<(N+2);apply_now();assert(icc_calls==1);
+    mask=0;apply_now();assert(icc_calls==1&&kernel_calls==2);
+    mask=(1u<<(N+3))-1;apply_now();for(size_t i=0;i<N;i++)assert(!running[i]);mask=0;apply_now();
+    puts("PASS 17 independent controls, stop ownership, no starting externally stopped services, recovery retry, device guard, exact ICC command.");
+    marker=0;assert(!tg_mod_init(host));assert(control_created==1);pump_controls();
+    assert(now_ms==BOOT_SETTLE_MS);
+    int prior=stops[0];mask=1;tg_mod_changed(TG_CHANGED_CONFIG);
+    event_in(500,flip_back);pump_controls();assert(running[0]&&stops[0]==prior&&!ctrl_pending);
+    int64_t chosen=now_ms;
+    mask=1;tg_mod_changed(TG_CHANGED_CONFIG);
+    event_in(500,bounce_off_then_on);pump_controls();
+    assert(event_fn&&running[0]);now_ms=event_at;void(*fn)(void)=event_fn;event_fn=NULL;fn();pump_controls();
+    assert(!running[0]&&stops[0]==prior+1&&stop_at[0]==chosen+4000);
+    mask=0;tg_mod_changed(TG_CHANGED_CONFIG);pump_controls();
+    chosen=now_ms;
+    mask=1;tg_mod_changed(TG_CHANGED_CONFIG);
+    event_in(1000,add_second);pump_controls();
+    assert(!running[0]&&!running[1]&&stop_at[0]==chosen+3000&&stop_at[1]==chosen+4000);
+    chosen=now_ms;mask=0;tg_mod_changed(TG_CHANGED_CONFIG);pump_controls();
+    assert(running[0]&&running[1]&&start_at[0]==chosen+3000&&start_at[1]==chosen+3000);
+    puts("PASS independent 3-second stability windows, cancellation on return to applied state, exact stop/start delay.");
+    settings("Now");tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_created==1);
+    event_in(1000,change_to_off);pump_clean();assert(clean_choice(host)==CLEAN_OFF&&!clean_pending);
+    settings("Now");tg_mod_changed(TG_CHANGED_CONFIG);chosen=now_ms;pump_clean();
+    assert(now_ms>=chosen+3000&&clean_choice(host)==CLEAN_OFF&&last_clean==CLEAN_OFF&&!clean_pending);
+    settings("After Each Start");tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_created==2);
+    marker=0;assert(!tg_mod_init(host));pump_controls();assert(clean_created==3);
+    chosen=now_ms;alternate_request=1;pump_clean();assert(now_ms==chosen+3100&&clean_choice(host)==CLEAN_OFF&&last_clean==CLEAN_OFF&&!clean_pending);
+    settings("Now");tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_created==4);pump_clean();
+    assert(clean_choice(host)==CLEAN_OFF&&last_clean==CLEAN_OFF);
+    settings("Now");tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_created==5);pump_clean();
+    assert(clean_choice(host)==CLEAN_OFF&&!clean_pending);
+    settings("After Next Start");tg_mod_changed(TG_CHANGED_CONFIG);marker=0;
+    assert(!tg_mod_init(host));pump_controls();assert(clean_created==6);pump_clean();assert(clean_choice(host)==CLEAN_OFF);
+    lc_file config;assert(lc_read(cfgpath,&config)&&strstr(config.p,"other=keep"));lc_free(&config);
+    puts("PASS cleanup debounce, cancellation, pending Now replacement, repeated Now, next start consumption.");
+    unlink(cfgpath);unlink(".lock");assert(!chdir("/"));assert(!rmdir(dir));
+}

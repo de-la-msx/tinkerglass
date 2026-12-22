@@ -6,9 +6,9 @@
   "sdk": "^1.0.0",
   "id": "msx_logcontrol",
   "name": "LogControl",
-  "version": "0.4.1",
-  "summary": "Logdienste, Logbereinigung und ein USB-Modus (Bodentest).",
-  "description": "Experimenteller Mod für Bodentests. Nicht im Flug verwenden. Der Hauptschalter stoppt ausgewählte Dienste; USB und Bereinigung sind unabhängig. Clean All Logs entfernt alte Sitzungen und geschlossene System-/Kameralogs, nicht die laufende Sitzung, Firmware, Kalibrierung, Einschaltzähler oder Upgrade-Partition. Ausführung löscht Daten ohne PC-Sicherung. Kein Shutdown-Hook.",
+  "version": "0.5.1",
+  "summary": "Independent logging and system service controls for PC Display.",
+  "description": "ON disables the selected service; OFF releases suppression. All controls default OFF. Red services are experimental and may affect display, radio, or device management. KTOP, DDR Trace and ICC Monitor need a power cycle to restore DJI defaults. Each switch applies only after its value is unchanged for three seconds. Clean All Logs removes old Blackbox sessions only; shared system/camera logs and the current session are retained.",
   "license": "AGPL-3.0-or-later",
   "maturity": "alpha",
   "default": false,
@@ -20,73 +20,124 @@
     }
   },
   "config": {
-    "enabled": {
-      "type": "bool",
-      "label": "Bodentest: Abschaltung aktivieren (Neustart nötig)",
-      "default": false
-    },
-    "stop_cam_logcat": {
-      "type": "bool",
-      "label": "Cam Log",
-      "default": true
-    },
-    "stop_kernel_log": {
-      "type": "bool",
-      "label": "Kernel Log",
-      "default": true
-    },
-    "stop_system_log": {
-      "type": "bool",
-      "label": "System Log",
-      "default": true
-    },
-    "stop_upgrade_log": {
-      "type": "bool",
-      "label": "Upgrade Log",
-      "default": true
-    },
-    "stop_sys_perf_log": {
-      "type": "bool",
-      "label": "Performance Log",
-      "default": true
-    },
-    "stop_dji_blackbox_v2": {
+    "disable_log_blackbox": {
       "type": "bool",
       "label": "Blackbox Log",
-      "default": true
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Applies after 3 seconds unchanged."
     },
-    "stop_logd": {
+    "disable_log_sdr": {
       "type": "bool",
-      "label": "Android Log",
-      "default": true
+      "label": "SDR Radio Service",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Also affects radio functionality. Applies after 3 seconds unchanged."
     },
-    "stop_dji_sdrs_agent": {
+    "disable_log_performance": {
       "type": "bool",
-      "label": "SDR Radioservice",
-      "default": true
+      "label": "Performance Log",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Applies after 3 seconds unchanged."
     },
-    "stop_ktop": {
+    "disable_log_ktop": {
       "type": "bool",
       "label": "KTOP Log",
-      "default": false
+      "default": false,
+      "live": true,
+      "help": "ON stops tracing; OFF releases suppression. Power-cycle to restore stock tracing. Performance Log can re-enable tracing while running. Applies after 3 seconds unchanged."
     },
-    "stop_ddr_trace": {
+    "disable_log_ddr": {
       "type": "bool",
       "label": "DDR Trace",
-      "default": false
-    },
-    "usb_mode": {
-      "type": "enum",
-      "label": "USB Mode",
-      "default": "live TinkerGlass USB",
-      "options": [
-        "live DJI USB / OTG",
-        "live TinkerGlass USB",
-        "always DJI USB / OTG",
-        "always TinkerGlass USB"
-      ],
+      "default": false,
       "live": true,
-      "help": "Live: sofort, beim nächsten Einschalten TinkerGlass USB. Always: sofort und dauerhaft. Nur im Leerlauf ohne Streaming/USB-Zubehör. Auswahl ist ein Auftrag; bei Fehlschlag Systemlog prüfen. Nach jedem Wechsel 20 Sekunden warten."
+      "help": "ON stops tracing; OFF releases suppression. Power-cycle to restore stock tracing. Performance Log can re-enable tracing while running. Applies after 3 seconds unchanged."
+    },
+    "disable_log_icc": {
+      "type": "bool",
+      "label": "ICC Monitor",
+      "default": false,
+      "live": true,
+      "help": "ON stops tracing; OFF releases suppression. Power-cycle to restore stock tracing. Performance Log can re-enable tracing while running. Applies after 3 seconds unchanged."
+    },
+    "disable_log_system": {
+      "type": "bool",
+      "label": "System Log",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Applies after 3 seconds unchanged."
+    },
+    "disable_log_android": {
+      "type": "bool",
+      "label": "Android Log",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Applies after 3 seconds unchanged."
+    },
+    "disable_log_kernel": {
+      "type": "bool",
+      "label": "Kernel Log",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Applies after 3 seconds unchanged."
+    },
+    "disable_log_camera": {
+      "type": "bool",
+      "label": "Camera Log",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Applies after 3 seconds unchanged."
+    },
+    "disable_log_upgrade": {
+      "type": "bool",
+      "label": "Firmware Update Log",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Applies after 3 seconds unchanged."
+    },
+    "disable_service_system": {
+      "type": "bool",
+      "label": "System Management",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Experimental core service; can affect normal device functions. Test PC Display and cooling separately. Applies after 3 seconds unchanged."
+    },
+    "disable_service_camera": {
+      "type": "bool",
+      "label": "Camera Service",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Experimental core service; can affect normal device functions. Test PC Display and cooling separately. Applies after 3 seconds unchanged."
+    },
+    "disable_service_dsp": {
+      "type": "bool",
+      "label": "DSP Service",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Experimental core service; can affect normal device functions. Test PC Display and cooling separately. Applies after 3 seconds unchanged."
+    },
+    "disable_service_gfsk": {
+      "type": "bool",
+      "label": "GFSK Radio Service",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Experimental core service; can affect normal device functions. Test PC Display and cooling separately. Applies after 3 seconds unchanged."
+    },
+    "disable_service_interconnect": {
+      "type": "bool",
+      "label": "Interconnect Service",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Experimental core service; can affect normal device functions. Test PC Display and cooling separately. Applies after 3 seconds unchanged."
+    },
+    "disable_service_upgrade": {
+      "type": "bool",
+      "label": "Firmware Update Service",
+      "default": false,
+      "live": true,
+      "help": "ON disables; OFF restores a service stopped by LogControl. Experimental core service; can affect normal device functions. Test PC Display and cooling separately. Applies after 3 seconds unchanged."
     },
     "clean_request": {
       "type": "enum",
@@ -99,7 +150,7 @@
         "After Each Start"
       ],
       "live": true,
-      "help": "Now: sofort. After Next Start: einmalig beim nächsten Einschalten, Auftrag wird vor der Ausführung verbraucht. After Each Start: bei jedem Einschalten einmal, bleibt aktiv. Nur mit geladenem LogControl. Alte Logs werden ohne PC-Sicherung gelöscht; aktuelle Sitzung bleibt erhalten. Off deaktiviert automatische Bereinigung."
+      "help": "Now: after 3 seconds unchanged; After Next Start: once at next boot; After Each Start: every boot. Old Blackbox sessions only; current session and shared system/camera logs retained. No PC backup. One-shot request consumed before execution; check Logs for result."
     }
   }
 }

@@ -1,3 +1,4 @@
+import { MOD_RELEASE_ASSET } from "./release.ts";
 /** A mod repository; any name. The mod ID comes from the release's mod.json only. */
 export interface ModSource {
   owner: string;
@@ -17,6 +18,10 @@ export function requireGitHubModTopic(value: unknown, repository: string): void 
 
 export function modReleaseUrl(source: ModSource, tag: string): string {
   return `${source.url}/releases/tag/${encodeURIComponent(tag)}`;
+}
+
+export function modArchiveUrl(source: ModSource, tag: string): string {
+  return `${source.url}/releases/download/${encodeURIComponent(tag)}/${MOD_RELEASE_ASSET}`;
 }
 
 const REPO = /^[a-z0-9_][a-z0-9._-]{0,99}$/;

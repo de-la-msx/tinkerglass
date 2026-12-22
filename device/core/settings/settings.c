@@ -18,7 +18,7 @@
 
 #define MAX_MODS 32
 #define MAX_FIELDS TG_LIMIT_SETTINGS_FIELDS   /* the manifest check keeps a mod within it */
-#define MAX_OPTS 12
+#define MAX_OPTS 16
 #define MAX_WHEN 4   /* contract/mod.schema.json, config `when` */
 #define TXT 64
 #define LOG_LINES 64
@@ -220,6 +220,12 @@ static void home_conns(void) {
     }
 }
 
+#ifndef TG_BUILD_VERSION
+#define TG_BUILD_VERSION "dev"
+#endif
+
+static void version_text(char *out, size_t n) { snprintf(out, n, "v%s", TG_BUILD_VERSION); }
+
 static void uptime_text(char *out, size_t n) {
     char p[TGC_PATH_MAX], b[64];
     out[0] = 0;
@@ -241,7 +247,7 @@ static void storage_text(char *out, size_t n) {
 
 static void load_apps(void) {
     char p[TGC_PATH_MAX];
-    tgc_join(p, sizeof p, TG_PATH_CURRENT, TG_FILE_MENU);
+    tgc_join(p, sizeof p, tgc_current_dir(), TG_FILE_MENU);
     static char buf[TG_LIMIT_MENU_ENTRIES * 1024];   /* core.menu reads lines of up to 1024 bytes */
     if (tgc_read(p, buf, sizeof buf) < 0) return;
     char *save = NULL;
@@ -337,7 +343,7 @@ static modset_t *mod_slot(modset_t *m) {
 
 static int load_schema(void) {
     char p[TGC_PATH_MAX];
-    tgc_join(p, sizeof p, TG_PATH_CURRENT, TG_FILE_SETTINGS);
+    tgc_join(p, sizeof p, tgc_current_dir(), TG_FILE_SETTINGS);
     static char buf[65536];
     if (tgc_read(p, buf, sizeof buf) < 0) return -1;
     char *save = NULL;
@@ -671,12 +677,17 @@ static void build_page(frame_t *f, modset_t *m) {
                                   .tag = h->live && *h->st.tag ? h->st.tag : NULL, .level = h->live ? h->st.level : 0 },
                  ROW_INFO, 0);
     int staged = 0, strings = 0;
+    int logcontrol = !strcmp(m->id, "msx_logcontrol");
+    if (logcontrol)
+        page_add(f, (tg_ui_item){ .label = "ON = disabled (3 s)", .kind = TG_ITEM_NOTE }, ROW_INFO, 0);
     for (int i = 0; i < m->nf; i++) {
         const field_t *fd = &m->f[i];
         if (fd->kind == TG_ITEM_ROW) { strings += shown(m, fd); continue; }
         staged |= !fd->live;
         if (!shown(m, fd)) continue;
         page_add(f, (tg_ui_item){ .label = fd->label, .kind = fd->kind,
+                                  .dot = logcontrol && fd->kind == TG_ITEM_TOGGLE && !strncmp(fd->key, "disable_log_", 12) ? TG_UI_LABEL_GREEN : 0,
+                                  .danger = logcontrol && fd->kind == TG_ITEM_TOGGLE && !strncmp(fd->key, "disable_service_", 16),
                                   .tag = strcmp(fd->value, fd->orig) ? "edited" : fd->live ? "live" : NULL,
                                   .value = fd->kind == TG_ITEM_SLIDER ? field_value(fd) : fd->value,
                                   .pos = fd->kind == TG_ITEM_SLIDER ? integer(fd->value) : 0, .min = fd->min, .max = fd->max },
@@ -859,7 +870,7 @@ typedef struct {
     line_id anchor[NTABS];
     int reload, ready, action, failed, nafter;   /* ready: the reload and its apps are prepared */
     const char *note;
-    char uptime[32], storage[32];
+    char version[64], uptime[32], storage[32];   /* version: "v" + TG_BUILD_VERSION (suffix up to 40) */
     char launch[TG_REQUEST_PATH];          /* an app's request, published once the popup is gone */
     char after[MAX_AFTER * (TXT + 1)];     /* ids the reload at closing would stop: for the next UI */
     char after_req[TG_REQUEST_PATH];       /* their request to tgd, prepared */
@@ -929,8 +940,12 @@ static int refresh_interval(void) {
     return REFRESH_MS;
 }
 
-static int refresh(console_t *c) {
-    int changed = refresh_home();
+static uint64_t g_drawn;   /* the last frame's hash; 0: draw the next one (first, or after a key's modal) */
+
+static int refresh(tg_ui *ui, console_t *c) {
+    int changed = tg_ui_load_palette(ui);
+    if (changed) g_drawn = 0;
+    changed |= refresh_home();
     changed |= refresh_logs();
     for (int i = 0; i < g_napps; i++) {
         app_t *a = &g_apps[i];
@@ -941,11 +956,12 @@ static int refresh(console_t *c) {
         if (a->want < 0) continue;
         if (on == a->want || tgc_mono_ms() >= a->until) { a->want = -1; changed = 1; }
     }
-    char up[sizeof c->uptime], data[sizeof c->storage];
+    char ver[sizeof c->version], up[sizeof c->uptime], data[sizeof c->storage];
+    version_text(ver, sizeof ver);
     uptime_text(up, sizeof up);
     storage_text(data, sizeof data);
-    changed |= strcmp(up, c->uptime) != 0 || strcmp(data, c->storage) != 0;
-    strcpy(c->uptime, up); strcpy(c->storage, data);
+    changed |= strcmp(ver, c->version) != 0 || strcmp(up, c->uptime) != 0 || strcmp(data, c->storage) != 0;
+    strcpy(c->version, ver); strcpy(c->uptime, up); strcpy(c->storage, data);
     return changed;
 }
 
@@ -981,7 +997,6 @@ static void restore_selection(console_t *c, const frame_t *f) {
 }
 
 /* FNV-1a over what a frame shows: its strings by content, since they are rebuilt every render */
-static uint64_t g_drawn;   /* the last frame's hash; 0: draw the next one (first, or after a key's modal) */
 static void hash_bytes(uint64_t *h, const void *p, size_t n) {
     for (size_t i = 0; i < n; i++) *h = (*h ^ ((const unsigned char *)p)[i]) * 0x100000001b3ull;
 }
@@ -1033,7 +1048,8 @@ static void render(tg_ui *ui, console_t *c, frame_t *f) {
     } else switch (c->tab) {
     case TAB_HOME:
         build_home(f);
-        head.status = *c->uptime && *c->storage ? strf("%s  ·  %s", c->uptime, c->storage) : *c->uptime ? c->uptime : c->storage;
+        head.status = strf("%s%s%s%s%s", c->version, *c->uptime ? "  ·  " : "", c->uptime,
+                           *c->storage ? "  ·  " : "", c->storage);
         break;
     case TAB_MODS: build_mods(f); break;
     case TAB_LOGS: build_logs(f); break;
@@ -1274,7 +1290,7 @@ int main(int argc, char **argv) {
     remember_load(&c);
     frame_t frame;
     int draw = 1;
-    refresh(&c);
+    refresh(ui, &c);
     int64_t polled = tgc_mono_ms();
     for (;;) {
         if (draw) render(ui, &c, &frame);
@@ -1292,7 +1308,7 @@ int main(int argc, char **argv) {
             g_drawn = 0;   /* a dialog, dropdown or detail may have drawn over the canvas */
         }
         if (key == TG_UI_NONE || tgc_mono_ms() - polled >= interval) {
-            draw |= refresh(&c);
+            draw |= refresh(ui, &c);
             polled = tgc_mono_ms();
         }
     }

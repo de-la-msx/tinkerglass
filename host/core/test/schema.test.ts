@@ -23,7 +23,7 @@ const manifest = {
 
 test("standalone validators match the schemas and contain no dynamic evaluation", () => {
   const generated = readFileSync(join(root, VALIDATORS_PATH), "utf8");
-  assert.equal(generated, generateValidators(root), "run ./tg dev schema");
+  assert.equal(generated, generateValidators(root), "run tg dev schema");
   assert.doesNotMatch(generated, /\brequire\(|\bnew Function\b/);
 });
 
@@ -35,12 +35,16 @@ test("schema rejects malformed manifest fields while preserving semantic checks"
     [{ build: { ...manifest.build, images: { "radio.bin": { src: "a.c", ld: "a.ld", max: 0 } } } }, /\/build\/images\/radio.bin\/max/],
     [{ build: { ...manifest.build, images: { "radio.bin": { src: "../a.c", ld: "a.ld", max: 1 } } } }, /\/build\/images\/radio.bin\/src/],
     [{ build: { ...manifest.build, images: { "../radio": { src: "a.c", ld: "a.ld", max: 1 } } } }, /\/build\/images/],
+    [{ images: ["../outside.png"] }, /\/images\/0/],
+    [{ images: ["screenshots/one.png", "screenshots/one.png"] }, /images: duplicate path/],
     [{ config: { enabled: { type: "bool", label: "Enabled", default: 0 } } }, /\/config\/enabled\/default/],
     [{ links: { companions: [{ label: "site" }] } }, /\/links\/companions\/0/],
     [{ authors: [{ name: "A", website: "https://example.org/%zz" }] }, /\/authors\/0\/website/],
   ] as const) {
     assert.throws(() => validateManifest({ ...manifest, ...patch }, "example/mod.json"), path);
   }
+  assert.throws(() => validateManifest({ ...manifest, images: ["screenshots/readme.txt"] }), /supported image format/);
+  assert.throws(() => validateManifest({ ...manifest, images: ["screenshots/file.constructor"] }), /supported image format/);
   const invalidRange = { ...manifest, sdk: "not a range" };
   assert.equal(validateMod(invalidRange), true);
   assert.throws(() => validateManifest(invalidRange), /sdk must be a SemVer range/);
@@ -92,13 +96,13 @@ test("a setting's when names other bool, enum or int settings of the mod, with v
 test("build discovery and bundle reader reject schema-invalid manifests", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tg-schema-"));
   try {
-    mkdirSync(join(dir, "mods/example"), { recursive: true });
+    mkdirSync(join(dir, "device/core/example"), { recursive: true });
     const invalid = { ...manifest, build: { preload: { src: 42 } } };
-    writeFileSync(join(dir, "mods/example/mod.json"), JSON.stringify(invalid));
-    assert.throws(() => discoverMods(dir), /mods\/example\/mod\.json.*\/build\/preload\/src/);
+    writeFileSync(join(dir, "device/core/example/mod.json"), JSON.stringify({ ...invalid, schema: 2, id: "core.example" }));
+    assert.throws(() => discoverMods(dir), /device\/core\/example\/mod\.json.*\/build\/preload\/src/);
     for (const json of [false, true]) {
       const args = [join(root, "host/cli/src/main.ts"), "dev", "proto-mod",
-        `--dir=${join(dir, "mods/example")}`, ...(json ? ["--json"] : [])];
+        `--dir=${join(dir, "device/core/example")}`, ...(json ? ["--json"] : [])];
       const cli = spawnSync(process.execPath, args, { encoding: "utf8" });
       assert.equal(cli.status, 1, cli.stderr);
       const message = json ? JSON.parse(cli.stdout).error : cli.stdout;
@@ -157,6 +161,29 @@ test("release schema and semantic archive checks both apply", async () => {
   assert.equal(validateRelease(noPanel), false);
   const unexpectedPanel = { ...meta, manifest };
   assert.throws(() => validateReleaseSchema(unexpectedPanel), /release\.json: \/panel is not allowed/);
+});
+
+test("standalone releases package screenshot bytes in manifest order", async () => {
+  const imagePaths = ["screenshots/front.png", "screenshots/menu.webp"];
+  const imageData = new Map([
+    [imagePaths[0], strToU8("front image")],
+    [imagePaths[1], strToU8("menu image")],
+  ]);
+  const library = strToU8("library");
+  const libraryPath = "mods/example/example.so";
+  const meta: ModReleaseMeta = {
+    schema: 1, sdk: device.sdk,
+    manifest: validateManifest({ ...manifest, images: imagePaths }),
+    files: [{ path: libraryPath, size: library.length, sha256: await sha256Hex(library), mode: "0644", label: "lib" }],
+  };
+  const files = new Map([[libraryPath, library]]);
+  const read = (images: Map<string, Uint8Array>) =>
+    readModRelease(writeModRelease(meta, files, undefined, images));
+  const result = await read(imageData);
+  assert.deepEqual([...result.images.keys()], imagePaths);
+  assert.deepEqual([...result.images], [...imageData]);
+  await assert.rejects(read(new Map([[imagePaths[0], imageData.get(imagePaths[0])!]])), /release image missing/);
+  await assert.rejects(read(new Map([...imageData, ["screenshots/extra.png", strToU8("extra")]])), /unlisted archive entry/);
 });
 
 test("a release loads with the same SDK major, no newer than the app's", async () => {

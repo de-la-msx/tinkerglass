@@ -23,6 +23,7 @@
 
 #include <stdint.h>
 #include "icons.h"
+#include "tg_palette.h"
 
 #define TG_UI_W 1920
 #define TG_UI_H 1080
@@ -52,8 +53,29 @@ tg_ui *tg_ui_open_popup(const char *app);
  * canvas outside the rectangle is never shown, inside it starts transparent. No full-screen
  * fallback: NULL when core.display can't show it (or the rectangle is off the screen). */
 tg_ui *tg_ui_open_popup_at(const char *app, int x, int y, int w, int h);
+/* Draw only: the fonts and a transparent canvas, no screen, no buttons, no lease, no stop signal
+ * handlers. For pictures the app publishes itself, e.g. the overlay card's frames (tg_popup.h,
+ * files.overlay): tg_ui_present shows nothing and returns -1, tg_ui_key returns TG_UI_EXIT at once.
+ * Pixels are straight alpha: publish them with tg_popup_write_card(..., premultiplied = 0).
+ * NULL if the fonts are unavailable. */
+tg_ui *tg_ui_open_canvas(const char *app);
 /* Give everything back; the stock GUI shows again. */
 void tg_ui_close(tg_ui *ui);
+/* Palette must outlive ui; NULL restores the toolkit's original colors. */
+void tg_ui_set_palette(tg_ui *ui, const tg_palette *palette);
+/* Style must outlive ui; NULL restores the toolkit's own shapes. */
+void tg_ui_set_style(tg_ui *ui, const tg_style *style);
+/* Sync ui's palette, and style if the file has one, from the shared palette file
+ * (<run>/ui/palette). A file without a style, or no file, restores the toolkit's shapes only
+ * where they came from a file: a style from tg_ui_set_style stays. Invalid files keep the
+ * last good ones. Returns 1 if the active palette or style changed, 0 otherwise. */
+int tg_ui_load_palette(tg_ui *ui);
+/* Read the palette and style in effect, for apps that draw their own screens: a role's color
+ * (the theme's, or the toolkit's own), the corner radius the style asks for (the style's
+ * square percentage shrinks it, 100 gives 0), and the style itself (NULL: the toolkit's own look). */
+uint32_t tg_ui_color(const tg_ui *ui, int role);
+int tg_ui_corner(const tg_ui *ui, int radius);
+const tg_style *tg_ui_style(const tg_ui *ui);
 
 uint32_t *tg_ui_pixels(tg_ui *ui);                /* canvas, TG_UI_W x TG_UI_H */
 int tg_ui_present(tg_ui *ui);                     /* 0 ok */
@@ -109,6 +131,8 @@ typedef struct {
 #define TG_UI_DOT_AMBER 0xffffb020u
 #define TG_UI_DOT_RED   0xffe5484du
 #define TG_UI_DOT_BLUE  0xff3b8cf6u
+/* In a toggle item only, request a green label instead of a status dot. */
+#define TG_UI_LABEL_GREEN 1u
 
 int tg_ui_move(const tg_ui_item *items, int n, int sel, int dir);
 /* A centred message on the standard background (e.g. "Applying…"). */
@@ -155,9 +179,11 @@ void tg_ui_pane(tg_ui *ui, const tg_ui_screen *s);
 /* A list under the selected row of the last tg_ui_pane; returns the chosen index, -1 on Back, -2 on exit. */
 int tg_ui_dropdown(tg_ui *ui, const char *title, const char *const *options, int n, int current);
 /* A modal with all of `text`, wrapped, under `title`; Up and Down scroll, OK or Back closes it. `level` colours the
- * title like a log row (0 plain, 1 warning, 2 error). 0 when closed, -1 on exit. */
+ * title like a log row (0 plain, 1 warning, 2 error). '\n' breaks a line, an empty one a paragraph. 1 when OK closed
+ * it, 0 when Back or Left did, -1 on exit. */
 int tg_ui_detail(tg_ui *ui, const char *title, const char *text, int level);
-/* A modal over the last screen: 1 for `ok`, 0 for `alt` (or Back), -1 on exit. */
+/* A modal over the last screen: 1 for `ok`, 0 for `alt` (or Back), -1 on exit. `text` is at most three lines,
+ * wrapped; '\n' breaks a line too, but the height is fixed, so keep it to a paragraph. */
 int tg_ui_dialog(tg_ui *ui, const char *title, const char *text, const char *ok, const char *alt, int danger);
 
 #endif

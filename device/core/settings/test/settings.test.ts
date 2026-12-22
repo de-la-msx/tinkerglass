@@ -2,7 +2,7 @@
 // from $TG_UI_KEYS; device paths live under a temporary $TG_ROOT.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { dirname, join, resolve } from "node:path";
 import { linuxC } from "../../../../host/testing.ts";
@@ -156,6 +156,104 @@ function pixels(ppm: string) {
   const off = b.length - 1920 * 1080 * 3;
   return (x: number, y: number) => [...b.subarray(off + (y * 1920 + x) * 3, off + (y * 1920 + x) * 3 + 3)];
 }
+
+const PALETTE_MAGIC = 0x5447504c;
+const PALETTE_VERSION = 1;
+const PALETTE_ORIGINAL = [
+  0xff050a0b, 0x30ffffff, 0xffe8f1f1, 0xffa3b5b7,
+  0xff5fd4c4, 0xff062320, 0xff5ab4f0, 0xff3a4b4e,
+  0xff0b1315, 0xff1e3f3d, 0xff091113, 0xff101d20,
+  0xff122226, 0xff1a2f33, 0xff1c2d30, 0xff123a35,
+];
+const PALETTE_EMBER = [
+  0xff0a0605, 0x30ffe5d0, 0xfff8eee8, 0xffc6a89c,
+  0xffff8a4c, 0xff280e02, 0xffffc15e, 0xff4d332a,
+  0xff140b09, 0xff47241a, 0xff100807, 0xff1d100d,
+  0xff22130f, 0xff311b15, 0xff2b1813, 0xff401e11,
+];
+
+/* tg_style, in order: flags, square, bevel_light, bevel_dark, title_from, title_to, title_text,
+ * field, field_edge, check, thumb, modal. A style makes the file a version 2 one. */
+const STYLE_FIELDS = 12;
+function writePalette(r: string, colors: number[], style?: number[]) {
+  const dir = join(r, "data/tinkerglass/run/ui");
+  mkdirSync(dir, { recursive: true });
+  const words = [...colors, ...(style ?? [])];
+  const buf = Buffer.alloc(8 + words.length * 4);
+  buf.writeUInt32LE(PALETTE_MAGIC, 0);
+  buf.writeUInt32LE(style ? 2 : PALETTE_VERSION, 4);
+  words.forEach((c, i) => buf.writeUInt32LE(c >>> 0, 8 + i * 4));
+  const tmp = join(dir, `palette.tmp.${process.pid}`);
+  writeFileSync(tmp, buf);
+  renameSync(tmp, join(dir, "palette"));
+}
+
+test("dynamic run/ui/palette recolors the console; removing or breaking it keeps original colors", () => {
+  const stockDir = mkdtempSync(join(TMP, "pal-stock-"));
+  run(root(), "DOWN", join(stockDir, "f-%02d.ppm"));
+  const stockFrame = readFileSync(lastFrame(stockDir, "f-"));
+  assert.deepEqual(pixels(lastFrame(stockDir, "f-"))(1500, 800), [0x0b, 0x13, 0x15]);
+
+  const origDir = mkdtempSync(join(TMP, "pal-orig-"));
+  const rOrig = root();
+  writePalette(rOrig, PALETTE_ORIGINAL);
+  run(rOrig, "DOWN", join(origDir, "f-%02d.ppm"));
+  assert.ok(readFileSync(lastFrame(origDir, "f-")).equals(stockFrame), "ORIGINAL palette matches stock frame");
+
+  const emberDir = mkdtempSync(join(TMP, "pal-ember-"));
+  const rEmber = root();
+  writePalette(rEmber, PALETTE_EMBER);
+  run(rEmber, "DOWN", join(emberDir, "f-%02d.ppm"));
+  assert.deepEqual(pixels(lastFrame(emberDir, "f-"))(1500, 800), [0x14, 0x0b, 0x09]);
+  assert.ok(count(lastFrame(emberDir, "f-"), 365, 170, 665, 320, [0xff, 0x8a, 0x4c]) > 5000,
+    "selected rail tile uses the palette accent");
+
+  const badDir = mkdtempSync(join(TMP, "pal-bad-"));
+  const rBad = root();
+  mkdirSync(join(rBad, "data/tinkerglass/run/ui"), { recursive: true });
+  writeFileSync(join(rBad, "data/tinkerglass/run/ui/palette"), "not-a-palette");
+  run(rBad, "DOWN", join(badDir, "f-%02d.ppm"));
+  assert.deepEqual(pixels(lastFrame(badDir, "f-"))(1500, 800), [0x0b, 0x13, 0x15], "malformed palette file falls back to stock");
+});
+
+test("an open console follows dynamic run/ui/palette updates and restores original when removed", async () => {
+  const r = root();
+  const palPath = join(r, "data/tinkerglass/run/ui/palette");
+  const dir = mkdtempSync(join(TMP, "pal-live-"));
+  const p = spawn(join(TMP, "render"), [], {
+    env: { ...process.env, TG_ROOT: r, TG_UI_FONTS: join(REPO, "device/lib/ui/font"), TG_UI_DUMP: join(dir, "f-%02d.ppm") },
+  });
+  const lines = createInterface({ input: p.stdout })[Symbol.asyncIterator]();
+  async function step(cmd: string) {
+    p.stdin.write(`${cmd}\n`);
+    assert.equal((await lines.next()).done, false);
+    return lastFrame(dir, "f-");
+  }
+  try {
+    const stock = readFileSync(await step("down"));
+    writePalette(r, PALETTE_EMBER);
+    const ember = await step("poll");
+    assert.deepEqual(pixels(ember)(1500, 800), [0x14, 0x0b, 0x09]);
+    assert.equal(await step("poll"), ember, "unchanged palette does not redraw");
+    const custom = [...PALETTE_EMBER];
+    custom[8] = 0xff654321;
+    writePalette(r, custom);
+    const edited = await step("poll");
+    assert.notEqual(edited, ember);
+    assert.deepEqual(pixels(edited)(1500, 800), [0x65, 0x43, 0x21]);
+    unlinkSync(palPath);
+    assert.ok(readFileSync(await step("poll")).equals(stock), "removing run/ui/palette restores the stock frame");
+    writePalette(r, custom);
+    await step("poll");
+    writeFileSync(palPath, "bad");
+    assert.deepEqual(pixels(await step("poll"))(1500, 800), [0x65, 0x43, 0x21],
+      "invalid palette file preserves the last valid palette");
+  } finally {
+    const exited = new Promise((done) => p.once("exit", done));
+    p.stdin.end();
+    if (p.exitCode === null && p.signalCode === null) await exited;
+  }
+});
 
 test("the note goes when its time is up, without a key; page, selection and value stay", () => {
   const r = root();
@@ -962,13 +1060,75 @@ const APP_LOG =
   "2026-12-06T05:30:00.000Z I stream[12] first line\n" +
   "2026-12-06T05:30:01.000Z W stream[12] second line\n" +
   "2026-12-06T05:30:02.000Z E menu[9] third line\n";
+// by message: the console logs lines of its own, and their time can be any
+const fromAppLog = (i: { label: string }) => /: (first|second|third) line$/.test(i.label);
+
+test("a palette with light accent ink keeps warning and error tags in their original dark ink", () => {
+  const r = withMenu();
+  const joshua = [...PALETTE_ORIGINAL];
+  joshua[4] = 0xff8a2be2;
+  joshua[5] = 0xffffffff;
+  writePalette(r, joshua);
+  writeFileSync(join(r, "data/tinkerglass/log/tinkerglass.log"), APP_LOG);
+  const dir = mkdtempSync(join(TMP, "theme-logs-"));
+  run(r, LOGS, join(dir, "f-%02d.ppm"));
+  assert.ok(count(lastFrame(dir, "f-"), 700, 300, 1560, 900, [0x06, 0x23, 0x20]) > 50,
+    "semantic badges keep dark, readable text instead of the palette's white accent ink");
+});
+
+test("a styled palette file changes the console's shapes; an empty style and a cut file do not", () => {
+  const frame = (colors?: number[], style?: number[]) => {
+    const r = root(), dir = mkdtempSync(join(TMP, "style-"));
+    if (colors) writePalette(r, colors, style);
+    run(r, "DOWN", join(dir, "f-%02d.ppm"));
+    return lastFrame(dir, "f-");
+  };
+  const stock = readFileSync(frame());
+  assert.ok(readFileSync(frame(PALETTE_ORIGINAL, new Array(STYLE_FIELDS).fill(0))).equals(stock),
+    "a style of zeros is the console's own look");
+  assert.deepEqual(pixels(frame(PALETTE_EMBER, new Array(STYLE_FIELDS - 1).fill(0)))(1500, 800), [0x0b, 0x13, 0x15],
+    "a style of the wrong size is an invalid file: the original colors stay");
+
+  const MAGENTA = 0xffff00ff, LIME = 0xff00ff00;
+  const bevel = frame(PALETTE_EMBER, [1, 100, LIME, 0xff000000, MAGENTA, MAGENTA, 0xffffffff, 0, 0, 0, 0, 0]);
+  assert.deepEqual(pixels(bevel)(1500, 800), [0x14, 0x0b, 0x09], "the palette of a styled file applies");
+  assert.ok(count(bevel, 700, 60, 1580, 200, [0xff, 0x00, 0xff]) > 20000, "the heading has the title band");
+  assert.ok(count(bevel, 320, 40, 1600, 1040, [0x00, 0xff, 0x00]) > 2000, "panels have the light side of a bevel");
+  const plain = frame(PALETTE_EMBER);
+  assert.equal(count(plain, 320, 40, 1600, 1040, [0x00, 0xff, 0x00]), 0);
+});
+
+test("a theme's title band stays out of a danger question", () => {
+  const MAGENTA = 0xffff00ff, BAND = [1, 100, 0xff00ff00, 0xff000000, MAGENTA, MAGENTA, 0xffffffff, 0, 0, 0, 0, 0];
+  const r = root(), dir = mkdtempSync(join(TMP, "style-danger-"));
+  writePalette(r, PALETTE_EMBER, BAND);
+  run(r, `${SYSTEM},DOWN,OK`, join(dir, "f-%02d.ppm"));   // Power off: a danger dialog
+  assert.equal(count(lastFrame(dir, "f-"), 0, 0, 1920, 1080, [0xff, 0x00, 0xff]), 0, "no band in the dialog; the scrim dims the heading's");
+});
+
+test("Custom cannot hide error alerts or detail text behind matching palette colors", () => {
+  const r = withMenu();
+  writePalette(r, PALETTE_ORIGINAL.map(() => 0xffff6b6b));
+  writeFileSync(join(r, "data/tinkerglass/log/tinkerglass.log"), "2026-12-06T05:30:02.000Z E menu[9] error detail\n");
+  const homeDir = mkdtempSync(join(TMP, "custom-error-home-"));
+  run(r, "", join(homeDir, "f-%02d.ppm"));
+  const home = lastFrame(homeDir, "f-");
+  assert.ok(count(home, 300, 350, 1600, 1000, [0x0c, 0x14, 0x16]) > 1000, "error row uses a protected dark surface");
+  assert.ok(count(home, 300, 350, 1600, 1000, [0xff, 0x6b, 0x6b]) > 0, "error badge ink stays visible");
+
+  const logsDir = mkdtempSync(join(TMP, "custom-error-detail-"));
+  run(r, `${LOGS},DOWN,OK`, join(logsDir, "f-%02d.ppm"));
+  const detail = lastFrame(logsDir, "f-");
+  assert.ok(count(detail, 350, 180, 1570, 920, [0x0c, 0x14, 0x16]) > 10000, "diagnostic modal uses a protected dark surface");
+  assert.ok(count(detail, 350, 180, 1570, 920, [0xe8, 0xf1, 0xf1]) > 20, "diagnostic body uses protected readable text");
+});
 
 test("Logs: warnings and errors by default, each level in its own colour", () => {
   const r = withMenu();
   writeFileSync(join(r, "data/tinkerglass/log/tinkerglass.log"), APP_LOG);
   const s = last(r, LOGS);
   assert.deepEqual(of(s, K.FILTER).map((i) => i.label), ["All logs", "Warnings + errors", "All mods"]);
-  assert.deepEqual(of(s, K.LOG).filter((i) => i.value.startsWith("05:30")).map((i) => i.label), ["menu: third line", "stream: second line"]);
+  assert.deepEqual(of(s, K.LOG).filter(fromAppLog).map((i) => i.label), ["menu: third line", "stream: second line"]);
   const dir = mkdtempSync(join(TMP, "frames-"));
   run(r, `${LOGS},BACK,BACK`, join(dir, "logs-%02d.ppm"));
   const frame = lastFrame(dir, "logs-");
@@ -983,7 +1143,7 @@ test("Logs filters: level steps, the mod filter lists the components, sources sw
   writeFileSync(join(runDir(r, "stream"), "bridge.log"), "1700000000 listening on 47800\n");
   const all = last(r, `${LOGS},RIGHT,OK,UP,OK`);
   assert.deepEqual(of(all, K.FILTER).map((i) => i.label), ["All logs", "All levels", "All mods"]);
-  assert.deepEqual(of(all, K.LOG).filter((i) => i.value.startsWith("05:30")).map((i) => [i.label, i.value]),
+  assert.deepEqual(of(all, K.LOG).filter(fromAppLog).map((i) => [i.label, i.value]),
     [["menu: third line", "05:30:02"], ["stream: second line", "05:30:01"], ["stream: first line", "05:30:00"]], "newest first");
   assert.deepEqual(of(last(r, `${LOGS},RIGHT,OK,DOWN,OK`), K.LOG).map((i) => i.label), ["menu: third line"], "Errors only");
   // the mod dropdown lists the components seen, stream first; its lines lose the prefix

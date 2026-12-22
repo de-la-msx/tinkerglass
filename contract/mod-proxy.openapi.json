@@ -182,6 +182,36 @@
         "responses": { "204": { "$ref": "#/components/responses/Preflight" } }
       }
     },
+    "/repos/{host}/{owner}/{repo}/-/latest": {
+      "parameters": [
+        { "$ref": "#/components/parameters/Host" },
+        { "$ref": "#/components/parameters/Owner" },
+        { "$ref": "#/components/parameters/Repo" }
+      ],
+      "post": {
+        "operationId": "announceLatestRelease",
+        "summary": "Resolve and cache the forge's latest stable release",
+        "description": "Uses proxy forge credentials. Applies the same admission, validation and rate limits as a tagged announcement.",
+        "responses": {
+          "200": {
+            "description": "Resolved tag and cached repository.",
+            "content": { "application/json": { "schema": {
+              "type": "object", "required": ["tag", "repo"],
+              "properties": {
+                "tag": { "$ref": "#/components/schemas/ReleaseSelector" },
+                "repo": { "$ref": "#/components/schemas/Repo" }
+              }
+            } } }
+          },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "options": {
+        "operationId": "optionsLatestRelease",
+        "responses": { "204": { "$ref": "#/components/responses/Preflight" } }
+      }
+    },
     "/repos/{host}/{owner}/{repo}/-/releases/{tag}": {
       "parameters": [
         { "$ref": "#/components/parameters/Host" },
@@ -420,6 +450,65 @@
         "responses": { "204": { "$ref": "#/components/responses/Preflight" } }
       }
     },
+    "/repos/{host}/{owner}/{repo}/-/releases/{tag}/mods/{modId}/variants/{sha256}/images/{index}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/Host" },
+        { "$ref": "#/components/parameters/Owner" },
+        { "$ref": "#/components/parameters/Repo" },
+        { "$ref": "#/components/parameters/Tag" },
+        { "$ref": "#/components/parameters/ModId" },
+        { "name": "sha256", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Digest" } },
+        { "name": "index", "in": "path", "required": true, "description": "Zero-based image order from manifest.images.", "schema": { "type": "integer", "minimum": 0 } },
+        { "name": "If-None-Match", "in": "header", "description": "Matching image ETags return 304.", "schema": { "type": "string" } }
+      ],
+      "get": {
+        "operationId": "getModImage",
+        "summary": "Fetch a cached variant screenshot",
+        "description": "Cache-only. Images are stored per variant and release, selected by zero-based manifest.images order. Returns 404 when that variant or image is not cached.",
+        "responses": {
+          "200": {
+            "description": "Cached screenshot bytes.",
+            "headers": {
+              "Content-Length": { "schema": { "type": "integer", "minimum": 0 } },
+              "Content-Type": { "schema": { "type": "string", "pattern": "^(image/.+|application/octet-stream)$" } },
+              "Cache-Control": { "$ref": "#/components/headers/ArchiveCacheControl" },
+              "ETag": { "$ref": "#/components/headers/ArchiveETag" }
+            },
+            "content": {
+              "image/*": { "schema": { "type": "string", "format": "binary" } },
+              "application/octet-stream": { "schema": { "type": "string", "format": "binary" } }
+            }
+          },
+          "304": { "$ref": "#/components/responses/ImageNotModified" },
+          "400": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "head": {
+        "operationId": "headModImage",
+        "summary": "Check a cached variant screenshot without downloading it",
+        "responses": {
+          "200": {
+            "description": "Cached screenshot metadata; no response body.",
+            "headers": {
+              "Content-Length": { "schema": { "type": "integer", "minimum": 0 } },
+              "Content-Type": { "schema": { "type": "string", "pattern": "^(image/.+|application/octet-stream)$" } },
+              "Cache-Control": { "$ref": "#/components/headers/ArchiveCacheControl" },
+              "ETag": { "$ref": "#/components/headers/ArchiveETag" }
+            }
+          },
+          "304": { "$ref": "#/components/responses/ImageNotModified" },
+          "400": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "options": {
+        "operationId": "optionsModImage",
+        "responses": { "204": { "$ref": "#/components/responses/Preflight" } }
+      }
+    },
     "/repos/{host}/{owner}/{repo}/-/releases/{tag}/mods/{modId}/variants/{sha256}": {
       "parameters": [
         { "$ref": "#/components/parameters/Host" },
@@ -554,10 +643,14 @@
       "delete": {
         "operationId": "deleteAttestations",
         "summary": "Delete cached attestations for a digest",
-        "description": "Removes every stored bundle and the last GitHub lookup status for the digest. The collection is shared across variants with the same digest; the addressed variant must be cached.",
+        "description": "Removes every stored bundle and the last GitHub lookup status for the digest. With log-index, removes only the bundles whose Rekor transparency log entry has that index and keeps the lookup status. The collection is shared across variants with the same digest; the addressed variant must be cached.",
         "security": [{ "AdminJWT": [] }],
+        "parameters": [
+          { "name": "log-index", "in": "query", "required": false, "schema": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" } }
+        ],
         "responses": {
           "204": { "$ref": "#/components/responses/Deleted" },
+          "400": { "$ref": "#/components/responses/Error" },
           "401": { "$ref": "#/components/responses/Error" },
           "404": { "$ref": "#/components/responses/Error" },
           "default": { "$ref": "#/components/responses/Error" }
@@ -647,6 +740,13 @@
           "X-Mod-Asset-Id": { "$ref": "#/components/headers/AssetId" }
         }
       },
+      "ImageNotModified": {
+        "description": "Matching image validator; no body.",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/ArchiveCacheControl" },
+          "ETag": { "$ref": "#/components/headers/ArchiveETag" }
+        }
+      },
       "Preflight": {
         "description": "CORS preflight; no body. Also supported for otherwise unknown paths under the configured prefix.",
         "headers": {
@@ -689,6 +789,16 @@
             "type": "object",
             "minProperties": 1,
             "additionalProperties": { "type": "string", "minLength": 1 }
+          },
+          "images": {
+            "description": "Screenshot paths relative to the mod directory, shown in array order.",
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+              "not": { "pattern": "(^|/)\\.{1,2}(/|$)" }
+            }
           },
           "maturity": { "enum": ["stable", "alpha", "beta", "eol"] },
           "build": { "type": "object" }
@@ -794,6 +904,11 @@
         "properties": {
           "sha256": { "$ref": "#/components/schemas/Digest" },
           "bundles": { "type": "array", "items": { "$ref": "#/components/schemas/SigstoreBundle" } },
+          "githubIds": {
+            "type": "array",
+            "description": "Parallel to bundles: GitHub's attestation id (github.com/<owner>/<repo>/attestations/<id>) when known, else null.",
+            "items": { "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }] }
+          },
           "github": {
             "oneOf": [
               { "type": "null" },

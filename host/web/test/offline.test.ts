@@ -11,15 +11,16 @@ const BASE = `${ORIGIN}/tinkerglass/`;
 const zip = (s: string) => new TextEncoder().encode(s);
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
-function site(version: string, bundle = zip(`bundle ${version}`)) {
+function site(version: string, bundle = zip(`bundle ${version}`), n3 = zip(`N3 bundle ${version}`)) {
   const files: Record<string, BodyInit> = {
     "": `<html>start ${version}</html>`, "app/": `<html>app ${version}</html>`, "mods/": "<html>mods</html>",
-    "_app/version.json": JSON.stringify({ version }), "favicon.svg": "<svg/>", "bundle/tinkerglass.zip": bundle,
+    "fallback.html": `<html>shell ${version}</html>`,
+    "_app/version.json": JSON.stringify({ version }), "favicon.svg": "<svg/>", "bundle/tinkerglass.zip": bundle, "bundle/tinkerglass-zv300.zip": n3,
     "manifest.webmanifest": "{}", [`_app/immutable/entry/start.${version}.js`]: "start()",
   };
   const build: Build = {
-    version, prerendered: ["", "app/", "mods/", "manifest.webmanifest"], assets: ["favicon.svg", "bundle/tinkerglass.zip"],
-    immutable: [`_app/immutable/entry/start.${version}.js`], bundle: { path: "bundle/tinkerglass.zip", sha256: sha(bundle) },
+    version, prerendered: ["", "app/", "mods/", "manifest.webmanifest"], assets: ["favicon.svg", "bundle/tinkerglass.zip", "bundle/tinkerglass-zv300.zip"],
+    immutable: [`_app/immutable/entry/start.${version}.js`], bundles: [{ path: "bundle/tinkerglass.zip", sha256: sha(bundle) }, { path: "bundle/tinkerglass-zv300.zip", sha256: sha(n3) }],
   };
   return { files, build };
 }
@@ -42,6 +43,8 @@ test("install caches every page, asset and the bundle, past the HTTP cache", asy
 
 test("a bundle that isn't this build's fails the install and leaves no cache", async () => {
   const { files, build } = site("2");
+  for (const path of ["bundle/tinkerglass.zip", "bundle/tinkerglass-zv300.zip"])
+    await assert.rejects(worker(build, { ...files, [path]: zip("bundle of another deploy") }).install(), /not the bundle this version was built with/);
   const w = worker(build, { ...files, "bundle/tinkerglass.zip": zip("bundle of another deploy") });
   await assert.rejects(w.install(), /not the bundle this version was built with/);
   assert.deepEqual(await w.caches.keys(), []);
@@ -65,6 +68,11 @@ test("pages, code and bundle come from the cache only, offline too", async () =>
   assert.equal(await (await w.fetch(`${BASE}app/`, "navigate"))!.text(), "<html>app 4</html>");
   assert.equal(await (await w.fetch(`${BASE}?utm=x`, "navigate"))!.text(), "<html>start 4</html>");
   assert.equal(await (await w.fetch(`${BASE}bundle/tinkerglass.zip`))!.text(), "bundle 4");
+  assert.equal(await (await w.fetch(`${BASE}mod/github.com/example/horizon_guide?x=1`, "navigate"))!.text(), "<html>shell 4</html>");
+  assert.equal(await (await w.fetch(`${BASE}mod/github.com/example/horizon_guide/`, "navigate"))!.text(), "<html>shell 4</html>");
+  assert.equal(await (await w.fetch(`${BASE}mod/github.com/example/horizon_guide/v1.0.0`, "navigate"))!.text(), "<html>shell 4</html>");
+  assert.equal(await (await w.fetch(`${BASE}mod/local/my%20mod`, "navigate"))!.text(), "<html>shell 4</html>");
+  assert.equal(await (await w.fetch(`${BASE}mod/local`, "navigate"))!.text(), "<html>shell 4</html>");
   const r = (await w.fetch(`${BASE}app?x=1`, "navigate"))!;   // as the static host: /app → /app/
   assert.equal(r.status, 301);
   assert.equal(r.headers.get("location"), `${BASE}app/?x=1`);
@@ -72,6 +80,10 @@ test("pages, code and bundle come from the cache only, offline too", async () =>
   assert.equal(await w.fetch("https://other.test/app/", "navigate"), undefined);
   assert.equal(await w.fetch(`${BASE}unknown.txt`), undefined);
   assert.equal(await w.fetch(`${BASE}app/`, "cors", "POST"), undefined);
+  assert.equal(await w.fetch(`${BASE}mod/github.com/example/horizon_guide`, "cors"), undefined);
+  assert.equal(await w.fetch(`${BASE}mod/github.com/example/horizon_guide/extra/path`, "navigate"), undefined);
+  assert.equal(await w.fetch(`${BASE}mod/local/my-mod/extra`, "navigate"), undefined);
+  assert.equal(await w.fetch("https://other.test/tinkerglass/mod/github.com/example/horizon_guide", "navigate"), undefined);
 });
 
 test("activation deletes this site's older caches, not other sites' on the origin, and takes control", async () => {

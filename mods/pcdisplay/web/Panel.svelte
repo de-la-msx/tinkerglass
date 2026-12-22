@@ -1,16 +1,14 @@
 <script lang="ts">
-  // PC Display panel: stream this computer's screen to the goggles (WebCodecs
-  // H.264/H.265 → the bridge on the USB video interface, started through the control link),
-  // optional head tracking. No ADB involved.
+  // PC Display panel: stream this computer's screen to the goggles (the app captures it; WebCodecs
+  // H.264/H.265 → the bridge over a link stream, started through the control link),
+  // optional head tracking.
   import { onDestroy } from "svelte";
-  import { app } from "#web/app.svelte.ts";
-  import Message from "#web/components/Message.svelte";
+  import type { PanelCapture, PanelClient } from "#tg/panel";
   import { describe, refusal, type AccelPref, type CodecPref, type Selection } from "./encoder.ts";
   import { PoseView } from "./posegfx.ts";
   import { H, W, measureRefresh, probeEncoders, startStream, type ActualEncoder, type StreamHandle, type StreamStats } from "./stream.ts";
+  let { client }: { client: PanelClient } = $props();
 
-  // eyepiece-pc's default web UI address (EYEPIECE_PORT changes it there)
-  const EYEPIECE_URL = "http://127.0.0.1:4174/";
   let handle: StreamHandle | null = $state(null);
   let starting = $state(false);
   let fps = $state(60);
@@ -24,6 +22,7 @@
   let note = $state("");
   let canvas: HTMLCanvasElement | undefined = $state();
   let pose: PoseView | null = null;
+  const lifetime = new AbortController();
 
   $effect(() => { if (canvas && !pose) pose = new PoseView(canvas); });
   // phones (Chrome on Android) can't share their screen with a page
@@ -50,19 +49,21 @@
   $effect(() => { measureRefresh().then((r) => (refresh = r)); });
 
   async function start() {
-    const usb = app.usb ?? app.dev?.usb;
-    if (!usb) return;
     note = ""; starting = true;
+    let shared: PanelCapture | null = null;
     try {
+      shared = await client.capture.start({ fps, width: W, height: H });
+      lifetime.signal.throwIfAborted();
       handle = await startStream({
-        usb, control: app.link, fps, bitrate: mbps * 1e6, codec, accel, headTracking: head,
+        client, capture: shared, signal: lifetime.signal, fps, bitrate: mbps * 1e6, codec, accel, headTracking: head,
         onEncoder: (e) => (running = e),
         onStatus: (s) => (stats = s),
         onPose: (p) => pose?.set(p.yaw, p.pitch, p.roll),
-        onLog: (l) => app.log(`pcdisplay: ${l}`),
+        onLog: (l) => console.info(`pcdisplay: ${l}`),
         onStop: (r) => { note = `stopped: ${r}`; handle = null; stats = null; running = null; pose?.reset(); },
       });
     } catch (e) {
+      void shared?.stop().catch(() => {});
       note = e instanceof Error ? e.message : String(e);
       handle = null; running = null;
     } finally {
@@ -70,30 +71,15 @@
     }
   }
   const stop = () => handle?.stop("stopped");
-  onDestroy(() => { void handle?.stop("page left"); });
+  onDestroy(() => { lifetime.abort(); void handle?.stop("page left"); });
 
   // the capture delivers clearly less than asked for: say where the limit usually is
   const slowCapture = $derived(!!stats && stats.captureFps > 0 && stats.captureFps < fps * 0.9);
 </script>
 
-{#if app.usbStock}
-<div class="stack tight">
-  <div class="note warn small">
-    <strong>The goggles are in DJI's USB mode.</strong>
-    <span>PC Display (this panel and eyepiece-pc) needs the tinkerglass USB mode, which a power-on start enters by itself. Switch now: this page reconnects by itself after a few seconds, and it stays until the goggles restart.</span>
-  </div>
-  <div><button class="primary" onclick={app.switchUsb} disabled={!!app.busy}>{app.busy === "Switching USB" ? "Switching…" : "Switch USB for PC apps"}</button></div>
-  <p class="small muted">If eyepiece-pc was already waiting, connect it again afterwards.</p>
-</div>
-{:else}
 <div class="stack tight">
   <p class="small muted">A quick way to try it: streams a screen or window of this computer to the goggles. For daily use (lower latency, any GPU, opentrack output) use eyepiece-pc.</p>
-  <!-- A plain link, no probe: fetching 127.0.0.1 from this site would raise the browser's
-       local-network permission prompt, and eyepiece-pc only answers its own origin anyway. -->
-  <div class="row small">
-    <a class="btn" href={EYEPIECE_URL} target="_blank" rel="noopener noreferrer">Open eyepiece-pc</a>
-    <span class="muted">its web UI, when <code>eyepiece-pc --web</code> runs on this computer (<a href="https://github.com/tinkerglass-org/eyepiece-pc/releases" target="_blank" rel="noopener noreferrer">get it</a>). Only one of the two can stream at a time.</span>
-  </div>
+  <p class="small muted">eyepiece-pc's web UI is at <code>http://127.0.0.1:4174/</code> when it runs on this computer. Only one of the two can stream at a time.</p>
   {#if !capture && !handle}
     <div class="note warn small">
       <strong>Streaming needs a computer.</strong>
@@ -149,9 +135,8 @@
     {/if}
   {/if}
   <canvas bind:this={canvas} width="160" height="120" class:hidden={!head || !handle} aria-label="Head pose"></canvas>
-  {#if note}<div class="small muted"><Message text={note} /></div>{/if}
+  {#if note}<div class="small muted">{note}</div>{/if}
 </div>
-{/if}
 
 <style>
   .tight { gap: 8px; }

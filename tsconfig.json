@@ -13,5 +13,5 @@
     "resolveJsonModule": true,
     "skipLibCheck": true
   },
-  "include": ["host/core/src", "host/cli/src", "host/proxy/src", "device/**/*.test.ts", "mods/**/test/*.ts"]
+  "include": ["host/core/src", "host/cli/src", "host/proxy/src", "device/**/*.test.ts"]
 }

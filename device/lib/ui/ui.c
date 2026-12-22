@@ -45,6 +45,75 @@ void ui_log(tg_ui *ui, char level, const char *fmt, ...) {
 
 uint32_t *tg_ui_pixels(tg_ui *ui) { return ui->px; }
 
+int tg_ui_load_palette(tg_ui *ui) {
+    char p[TGC_PATH_MAX];
+    tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_UI_PALETTE);
+    struct stat st;
+    if (stat(p, &st) < 0) {
+        ui->pal_warned = 0;
+        if (!ui->pal_loaded && !ui->style_loaded) return 0;
+        if (ui->pal_loaded) ui->palette = NULL;
+        if (ui->style_loaded) ui->style = NULL;
+        ui->pal_loaded = ui->style_loaded = 0;
+        ui->pal_stamp = 0;
+        return 1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        if (!ui->pal_warned) {
+            ui_log(ui, 'E', "palette path %s is not a regular file", p);
+            ui->pal_warned = 1;
+        }
+        return 0;
+    }
+    long long stamp = (long long)st.st_ino * 1000003LL + (long long)st.st_size * 7919LL +
+                      (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    if (!stamp) stamp = 1;
+    if (stamp == ui->pal_stamp) return 0;
+    tg_style_file f = { .style = { 0 } };
+    int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat fst;
+    if (fstat(fd, &fst) < 0 || !S_ISREG(fst.st_mode)) {
+        close(fd);
+        if (!ui->pal_warned) {
+            ui_log(ui, 'E', "palette path %s is not a regular file", p);
+            ui->pal_warned = 1;
+        }
+        return 0;
+    }
+    ssize_t n = read(fd, &f, sizeof f);
+    char extra;
+    ssize_t more_r = n == (ssize_t)sizeof f ? read(fd, &extra, 1) : 0;
+    close(fd);
+    if (n < 0 || more_r < 0) return 0;
+    ui->pal_stamp = stamp;
+    int plain = n == (ssize_t)sizeof f.head && f.head.version == TG_PALETTE_VERSION;
+    int styled = n == (ssize_t)sizeof f && f.head.version == TG_PALETTE_VERSION_STYLED;
+    if (!(plain || styled) || more_r > 0 || f.head.magic != TG_PALETTE_MAGIC) {
+        if (!ui->pal_warned) {
+            ui_log(ui, 'E', "invalid palette file %s", p);
+            ui->pal_warned = 1;
+        }
+        return 0;
+    }
+    ui->pal_warned = 0;
+    /* A file without a style takes back only a style that came from a file: one that the
+     * program set stays. */
+    int same_style = styled ? ui->style_loaded && memcmp(&ui->style_buf, &f.style, sizeof f.style) == 0
+                            : !ui->style_loaded;
+    if (ui->pal_loaded && memcmp(&ui->pal_buf, &f.head.palette, sizeof f.head.palette) == 0 && same_style)
+        return 0;
+    ui->pal_buf = f.head.palette;
+    ui->pal_loaded = 1;
+    ui->palette = &ui->pal_buf;
+    if (styled) {
+        ui->style_buf = f.style;
+        ui->style = &ui->style_buf;
+    } else if (ui->style_loaded) ui->style = NULL;
+    ui->style_loaded = styled;
+    return 1;
+}
+
 /* ---- NV12 (BT.709, limited range), 2048-byte stride ---------------------- */
 
 #define STRIDE 2048                     /* the video plane wants 256-aligned NV12 strides */
@@ -467,6 +536,7 @@ static void screen_close(tg_ui *ui) {
 }
 
 int tg_ui_present(tg_ui *ui) {
+    if (ui->canvas) return -1;
     ui_state_flush(ui);
     if (ui->popup) return popup_present(ui);
     if (!ui->disp) return -1;
@@ -621,6 +691,7 @@ static int keys_open(tg_ui *ui) { (void)ui; return 0; }
 static void keys_close(tg_ui *ui) { (void)ui; }
 
 int tg_ui_present(tg_ui *ui) {
+    if (ui->canvas) return -1;
     ui_state_flush(ui);
     if (ui->popup) popup_present(ui);
     const char *pat = getenv("TG_UI_DUMP");      /* e.g. /tmp/x/frame-%03d.ppm */
@@ -678,6 +749,7 @@ static int key_next(tg_ui *ui, int timeout_ms) {
 
 /* keys counts the keys handed to the app; written when it next waits, it says the last one was handled */
 int tg_ui_key(tg_ui *ui, int timeout_ms) {
+    if (ui->canvas) return TG_UI_EXIT;           /* no buttons: waiting would block until killed */
     ui_state_flush(ui);
     int k = key_next(ui, timeout_ms);
     if (k == UI_KEY_BACK_HELD) {
@@ -738,9 +810,10 @@ static tg_ui *open_common(const char *app, int popup, int x, int y, int w, int h
     char fonts[TGC_PATH_MAX];
     const char *fe = getenv("TG_UI_FONTS");      /* host previews: the repo's font dir */
     if (fe && *fe) snprintf(fonts, sizeof fonts, "%s", fe);
-    else tgc_join(fonts, sizeof fonts, TG_PATH_CURRENT, TG_FILE_UI_FONTS);
+    else tgc_join(fonts, sizeof fonts, tgc_current_dir(), TG_FILE_UI_FONTS);
     ui->px = calloc((size_t)TG_UI_W * TG_UI_H, 4);
     if (!ui->px || ui_fonts_load(ui, fonts) < 0) goto fail;
+    tg_ui_load_palette(ui);   /* the theme in force, for programs that never poll the file */
     if (popup) {
         /* the UI shows the card over itself; wait for core.display to say so */
         int rc = popup_open(ui);
@@ -782,6 +855,24 @@ static tg_ui *open_common(const char *app, int popup, int x, int y, int w, int h
     ui_state_flush(ui);
     return ui;
 fail:
+    tg_ui_close(ui);
+    return NULL;
+}
+
+tg_ui *tg_ui_open_canvas(const char *app) {
+    tg_ui *ui = calloc(1, sizeof *ui);
+    if (!ui) return NULL;
+    snprintf(ui->app, sizeof ui->app, "%s", app ? app : "ui");
+    ui->canvas = 1;
+    ui->lease_fd = ui->key_fd[0] = ui->key_fd[1] = ui->popup_fd = ui->popup_lock = ui->sound_fd = -1;
+    pthread_mutex_init(&ui->mu, NULL);
+    ui->opened_ms = tgc_mono_ms();
+    char fonts[TGC_PATH_MAX];
+    const char *fe = getenv("TG_UI_FONTS");
+    if (fe && *fe) snprintf(fonts, sizeof fonts, "%s", fe);
+    else tgc_join(fonts, sizeof fonts, tgc_current_dir(), TG_FILE_UI_FONTS);
+    ui->px = calloc((size_t)TG_UI_W * TG_UI_H, 4);
+    if (ui->px && ui_fonts_load(ui, fonts) == 0) return ui;
     tg_ui_close(ui);
     return NULL;
 }
