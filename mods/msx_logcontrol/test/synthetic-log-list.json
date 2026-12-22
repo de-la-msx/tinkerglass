@@ -1,0 +1,33 @@
+{
+  "log_list": [
+    {
+      "boot_index": 200,
+      "path": "/blackbox/flight0001/test.log"
+    },
+    {
+      "boot_index": 201,
+      "path": "/blackbox/flight0040/test.log"
+    },
+    {
+      "boot_index": 202,
+      "path": "/blackbox/flight0041/test.log"
+    },
+    {
+      "boot_index": 203,
+      "path": "/blackbox/flight0042/test.log"
+    },
+    {
+      "boot_index": 204,
+      "path": "/blackbox/flight0043/test.log"
+    },
+    {
+      "boot_index": 205,
+      "path": "/blackbox/flight0044/test.log"
+    },
+    {
+      "boot_index": 205,
+      "path": "/blackbox/system/test.log"
+    }
+  ],
+  "fixture": "synthetic"
+}

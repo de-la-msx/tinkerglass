@@ -1,0 +1,105 @@
+{
+  "schema": 3,
+  "platforms": {
+    "zv902": "1.0.1600"
+  },
+  "sdk": "^1.0.0",
+  "id": "msx_logcontrol",
+  "name": "LogControl",
+  "version": "0.4.1",
+  "summary": "Logdienste, Logbereinigung und ein USB-Modus (Bodentest).",
+  "description": "Experimenteller Mod für Bodentests. Nicht im Flug verwenden. Der Hauptschalter stoppt ausgewählte Dienste; USB und Bereinigung sind unabhängig. Clean All Logs entfernt alte Sitzungen und geschlossene System-/Kameralogs, nicht die laufende Sitzung, Firmware, Kalibrierung, Einschaltzähler oder Upgrade-Partition. Ausführung löscht Daten ohne PC-Sicherung. Kein Shutdown-Hook.",
+  "license": "AGPL-3.0-or-later",
+  "maturity": "alpha",
+  "default": false,
+  "build": {
+    "preload": {
+      "src": [
+        "logcontrol.c"
+      ]
+    }
+  },
+  "config": {
+    "enabled": {
+      "type": "bool",
+      "label": "Bodentest: Abschaltung aktivieren (Neustart nötig)",
+      "default": false
+    },
+    "stop_cam_logcat": {
+      "type": "bool",
+      "label": "Cam Log",
+      "default": true
+    },
+    "stop_kernel_log": {
+      "type": "bool",
+      "label": "Kernel Log",
+      "default": true
+    },
+    "stop_system_log": {
+      "type": "bool",
+      "label": "System Log",
+      "default": true
+    },
+    "stop_upgrade_log": {
+      "type": "bool",
+      "label": "Upgrade Log",
+      "default": true
+    },
+    "stop_sys_perf_log": {
+      "type": "bool",
+      "label": "Performance Log",
+      "default": true
+    },
+    "stop_dji_blackbox_v2": {
+      "type": "bool",
+      "label": "Blackbox Log",
+      "default": true
+    },
+    "stop_logd": {
+      "type": "bool",
+      "label": "Android Log",
+      "default": true
+    },
+    "stop_dji_sdrs_agent": {
+      "type": "bool",
+      "label": "SDR Radioservice",
+      "default": true
+    },
+    "stop_ktop": {
+      "type": "bool",
+      "label": "KTOP Log",
+      "default": false
+    },
+    "stop_ddr_trace": {
+      "type": "bool",
+      "label": "DDR Trace",
+      "default": false
+    },
+    "usb_mode": {
+      "type": "enum",
+      "label": "USB Mode",
+      "default": "live TinkerGlass USB",
+      "options": [
+        "live DJI USB / OTG",
+        "live TinkerGlass USB",
+        "always DJI USB / OTG",
+        "always TinkerGlass USB"
+      ],
+      "live": true,
+      "help": "Live: sofort, beim nächsten Einschalten TinkerGlass USB. Always: sofort und dauerhaft. Nur im Leerlauf ohne Streaming/USB-Zubehör. Auswahl ist ein Auftrag; bei Fehlschlag Systemlog prüfen. Nach jedem Wechsel 20 Sekunden warten."
+    },
+    "clean_request": {
+      "type": "enum",
+      "label": "Clean All Logs",
+      "default": "Off",
+      "options": [
+        "Off",
+        "Now",
+        "After Next Start",
+        "After Each Start"
+      ],
+      "live": true,
+      "help": "Now: sofort. After Next Start: einmalig beim nächsten Einschalten, Auftrag wird vor der Ausführung verbraucht. After Each Start: bei jedem Einschalten einmal, bleibt aktiv. Nur mit geladenem LogControl. Alte Logs werden ohne PC-Sicherung gelöscht; aktuelle Sitzung bleibt erhalten. Off deaktiviert automatische Bereinigung."
+    }
+  }
+}

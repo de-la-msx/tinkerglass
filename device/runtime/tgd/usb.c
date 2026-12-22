@@ -33,6 +33,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/file.h>
+#include <errno.h>
 #include <unistd.h>
 
 #include "tgd.h"
@@ -47,6 +49,20 @@ static const char *const EPS[] = {
 };
 
 static void setting_path(char *p, size_t n) { tgc_join(p, n, TG_PATH_STATE, TG_FILE_USB_MODE); }
+
+/* MSX LogControl 0.3.0: serialize the existing init-owned switch with the
+ * boot worker. The request is ephemeral; an old request cannot survive boot.
+ * No new init service, shell script, stock file or gadget link is installed. */
+static void request_path(char *p, size_t n) { tgc_join(p, n, TG_PATH_RUN, "usb-switch.request"); }
+
+static int switch_lock(void) {
+    char p[TGC_PATH_MAX];
+    tgc_join(p, sizeof p, TG_PATH_STATE, "usb-switch.lock");
+    int fd = open(p, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) { close(fd); return -1; }
+    return fd;
+}
 
 int usb_mode_enabled(void) {
     char p[TGC_PATH_MAX], v[16] = "";
@@ -142,7 +158,9 @@ static void enter_detached(void) {
     for (int fd = 3; fd < 1024; fd++) close(fd);
     int null = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); if (null > 2) close(null); }
-    enter();
+    int lock = switch_lock();
+    if (lock >= 0) { enter(); close(lock); }
+    else tgc_log('W', "usb", "boot switch skipped: another switch holds the lock");
     _exit(0);
 }
 
@@ -156,37 +174,196 @@ void usb_mode_start(void) {
 
 #define SWITCH_SERVICE "tinkerglass_usbswitch"
 
-/* tgd usb enter (the init service of boot.rc, started by `usb switch`): the switch itself, after
- * a short delay so the host can put SELinux back over the ADB link it is about to lose. It has
- * to run under init: `sys.usb.config=none` makes init stop adbd and kill everything in its
- * cgroup, setsid children of an ADB shell included, which would leave USB unbound. */
-static int cmd_usb_enter(void) {
-    tgc_log('I', "usb", "switching in 3000 ms (init service)");
-    tgc_sleep_ms(3000);
-    enter();
-    printf("{\"ok\":true,\"active\":%s}\n", usb_mode_active() ? "true" : "false");
+/* Read back both mode properties and the UDC binding. A successful property
+ * write alone is not proof that the gadget was configured. */
+static int mode_bound(const char *mode) {
+    char cfg[PROP_MAX] = "", state[PROP_MAX] = "", udc[64] = "";
+    char p[TGC_PATH_MAX];
+    plat_prop_get("sys.usb.config", cfg, sizeof cfg);
+    plat_prop_get("sys.usb.state", state, sizeof state);
+    if (strcmp(cfg, mode) || strcmp(state, mode)) return 0;
+    P(p, GADGET_UDC);
+    return tgc_read(p, udc, sizeof udc) > 0 && udc[0] != '\n' && udc[0] != '\0';
+}
+
+static int wait_bound(const char *mode) {
+    int64_t end = tgc_mono_ms() + 8000;
+    do {
+        if (mode_bound(mode)) return 1;
+        tgc_sleep_ms(200);
+    } while (tgc_mono_ms() < end);
+    return mode_bound(mode);
+}
+
+static int set_mode(const char *mode) {
+    if (mode_bound(mode)) return 1;
+    if (plat_prop_set("sys.usb.config", "none") < 0) return 0;
+    int64_t end = tgc_mono_ms() + 4000;
+    char state[PROP_MAX] = "", udc[64] = "", p[TGC_PATH_MAX];
+    P(p, GADGET_UDC);
+    do {
+        plat_prop_get("sys.usb.state", state, sizeof state);
+        udc[0] = 0;
+        long n = tgc_read(p, udc, sizeof udc);
+        if (!strcmp(state, "none") && n >= 0 && (!udc[0] || udc[0] == '\n')) {
+            if (plat_prop_set("sys.usb.config", mode) < 0) return 0;
+            return wait_bound(mode);
+        }
+        tgc_sleep_ms(200);
+    } while (tgc_mono_ms() < end);
+    tgc_log('W', "usb", "no confirmed USB unbind for %s", mode);
     return 0;
 }
 
-/* tgd usb switch: enter the mode now, in a host session. Has init start the switch as a service
- * (never in this process or a child: see cmd_usb_enter) and answers first. */
+/* Explicit live requests do not alter the boot preference. Only the known
+ * firmware's three supported modes may be used, including for rollback. */
+static int live_switch(const char *target) {
+    char was[PROP_MAX] = "", dev[PROP_MAX] = "";
+    plat_prop_get("ro.product.device", dev, sizeof dev);
+    if (strcmp(dev, "e3t_zv902")) {
+        tgc_log('W', "usb", "live switch skipped on device %s", dev);
+        return 0;
+    }
+    plat_prop_get("sys.usb.config", was, sizeof was);
+    if ((strcmp(was, TG_USB_CONFIG_MODE) && strcmp(was, TG_USB_CONFIG_STOCK) &&
+         strcmp(was, TG_USB_CONFIG_ADB)) || !mode_bound(was)) {
+        tgc_log('W', "usb", "refusing live switch: unknown or unbound mode %s", was);
+        return 0;
+    }
+    if (!strcmp(was, target)) return 1;
+    if (!strcmp(target, TG_USB_CONFIG_MODE)) {
+        if (!ensure_rc()) return 0;
+        if (!eps_ready()) {
+            if (plat_prop_set("dji.tinkerglass.usb", "1") < 0) return 0;
+            int64_t end = tgc_mono_ms() + 5000;
+            while (!eps_ready() && tgc_mono_ms() < end) tgc_sleep_ms(100);
+            if (!eps_ready()) {
+                tgc_log('W', "usb", "endpoints not ready; keeping %s", was);
+                return 0;
+            }
+        }
+    }
+    tgc_log('I', "usb", "live switch %s -> %s", was, target);
+    if (set_mode(target)) {
+        tgc_log('I', "usb", "verified live mode %s", target);
+        return 1;
+    }
+    tgc_log('W', "usb", "live switch failed; attempting previous mode %s", was);
+    int restored = set_mode(was);
+    if (!restored) {
+        /* Last-resort rollback uses the upstream fixed-delay sequence even if
+         * a DJI none-state acknowledgement was never observed. */
+        if (plat_prop_set("sys.usb.config", "none") == 0) {
+            tgc_sleep_ms(1000);
+            if (plat_prop_set("sys.usb.config", was) == 0) restored = wait_bound(was);
+        }
+    }
+    tgc_log(restored ? 'I' : 'E', "usb", restored ?
+            "previous USB mode restored: %s" : "rollback not verified: %s; power-cycle", was);
+    return 0;
+}
+
+/* A unified selection sets the next boot preference even when the live
+ * transition cannot bind. The latter is independently verified/rolled back. */
+static int save_boot_preference(int enabled) {
+    char p[TGC_PATH_MAX];
+    setting_path(p, sizeof p);
+    if (enabled == usb_mode_enabled()) return 1;
+    if (enabled) {
+        if (unlink(p) < 0 && tgc_exists(p)) return 0;
+    } else if (tgc_write_atomic(p, "off\n", 4, 0644) < 0) return 0;
+    return usb_mode_enabled() == enabled;
+}
+
+static int unified_switch(const char *req) {
+    char dev[PROP_MAX] = "";
+    plat_prop_get("ro.product.device", dev, sizeof dev);
+    if (strcmp(dev, "e3t_zv902")) return 0;
+    int stock = !strcmp(req, "mode-live-stock") || !strcmp(req, "mode-always-stock");
+    int next_tg = strcmp(req, "mode-always-stock") != 0;
+    if (!save_boot_preference(next_tg)) {
+        tgc_log('E', "usb", "cannot save requested boot mode; live change skipped");
+        return 0;
+    }
+    tgc_log('I', "usb", "next boot preference: %s", next_tg ? "TinkerGlass" : "DJI");
+    return live_switch(stock ? TG_USB_CONFIG_STOCK : TG_USB_CONFIG_MODE);
+}
+
+/* All live transitions run in the existing init service: an ADB child cannot
+ * survive the unbind. The command that queues a request never touches the gadget. */
+static int cmd_usb_enter(void) {
+    tgc_sleep_ms(3000); /* preserve the host acknowledgement window */
+    int lock = switch_lock();
+    if (lock < 0) return tgd_fail("another USB switch is in progress");
+    char p[TGC_PATH_MAX], req[32] = "";
+    request_path(p, sizeof p);
+    long n = tgc_read(p, req, sizeof req);
+    if (n <= 0 || unlink(p) < 0) {
+        close(lock);
+        return tgd_fail("missing USB switch request");
+    }
+    int ok = 0;
+    if (!strcmp(req, "legacy")) {
+        enter();
+        ok = usb_mode_active();
+    } else if (!strcmp(req, "live-stock")) {
+        ok = live_switch(TG_USB_CONFIG_STOCK);
+    } else if (!strcmp(req, "live-tg")) {
+        ok = live_switch(TG_USB_CONFIG_MODE);
+    } else if (!strcmp(req, "mode-live-stock") || !strcmp(req, "mode-live-tg") ||
+               !strcmp(req, "mode-always-stock") || !strcmp(req, "mode-always-tg")) {
+        ok = unified_switch(req);
+    }
+    close(lock);
+    printf("{\"ok\":%s,\"active\":%s}\n", ok ? "true" : "false", usb_mode_active() ? "true" : "false");
+    return ok ? 0 : 1;
+}
+
+/* Serialize request creation and init admission. Release the lock before the
+ * delayed worker reads it; do not overwrite a request from a running service. */
+static int queue_switch(const char *req) {
+    if (!ensure_rc()) return tgd_fail("init cannot load boot.rc (see tgd log, usb)");
+    int lock = switch_lock();
+    if (lock < 0) return tgd_fail("USB switch busy");
+    char st[32] = "", p[TGC_PATH_MAX];
+    plat_service_state(SWITCH_SERVICE, st, sizeof st);
+    if (st[0] && strcmp(st, "stopped")) {
+        close(lock);
+        return tgd_fail("USB switch service busy");
+    }
+    request_path(p, sizeof p);
+    if (tgc_write_atomic(p, req, strlen(req), 0600) < 0) {
+        close(lock);
+        return tgd_fail("cannot write USB switch request");
+    }
+    if (plat_service(SWITCH_SERVICE, 1) < 0) {
+        unlink(p);
+        close(lock);
+        return tgd_fail("cannot start USB switch service");
+    }
+    int started = 0;
+    for (int i = 0; i < 20; i++) {
+        plat_service_state(SWITCH_SERVICE, st, sizeof st);
+        if (!strcmp(st, "running")) { started = 1; break; }
+        tgc_sleep_ms(100);
+    }
+    if (!started) {
+        unlink(p);
+        close(lock);
+        return tgd_fail("USB switch service did not start; no switch requested");
+    }
+    close(lock);
+    printf("{\"ok\":true,\"switching\":true,\"active\":%s}\n", usb_mode_active() ? "true" : "false");
+    return 0;
+}
+
 static int cmd_usb_switch(void) {
     if (!usb_mode_enabled()) return tgd_fail("the USB mode is off (tgd usb on)");
     if (usb_mode_active()) {
         printf("{\"ok\":true,\"switching\":false,\"active\":true}\n");
         return 0;
     }
-    tgc_log('I', "usb", "USB mode requested by the host");
-    if (!ensure_rc()) return tgd_fail("init cannot load boot.rc (see tgd log, usb)");
-    plat_service(SWITCH_SERVICE, 1);
-    char st[32] = "";
-    for (int i = 0; i < 20 && !st[0]; i++) {
-        tgc_sleep_ms(100);
-        plat_service_state(SWITCH_SERVICE, st, sizeof st);
-    }
-    if (!st[0]) return tgd_fail("init has no " SWITCH_SERVICE " service: an older boot.rc is loaded; restart the goggles once");
-    printf("{\"ok\":true,\"switching\":true,\"active\":false}\n");
-    return 0;
+    return queue_switch("legacy");
 }
 
 /* tgd usb [on|off|switch]: the setting takes effect at the next boot start */
@@ -194,15 +371,19 @@ int cmd_usb(const char *arg) {
     char p[TGC_PATH_MAX];
     if (arg && !strcmp(arg, "switch")) return cmd_usb_switch();
     if (arg && !strcmp(arg, "enter")) return cmd_usb_enter();
+    if (arg && !strcmp(arg, "live-stock")) return queue_switch("live-stock");
+    if (arg && !strcmp(arg, "live-tg")) return queue_switch("live-tg");
+    if (arg && (!strcmp(arg, "mode-live-stock") || !strcmp(arg, "mode-live-tg") ||
+                !strcmp(arg, "mode-always-stock") || !strcmp(arg, "mode-always-tg"))) return queue_switch(arg);
     setting_path(p, sizeof p);
     if (arg && !strcmp(arg, "off")) {
-        if (tgc_write_atomic(p, "off\n", 4, 0644) < 0) return tgd_fail("cannot write %s", p);
+        if (!save_boot_preference(0)) return tgd_fail("cannot write %s", p);
         tgc_log('I', "usb", "USB mode off from the next boot");
     } else if (arg && !strcmp(arg, "on")) {
-        if (unlink(p) < 0 && tgc_exists(p)) return tgd_fail("cannot remove %s", p);
+        if (!save_boot_preference(1)) return tgd_fail("cannot remove %s", p);
         tgc_log('I', "usb", "USB mode on from the next boot");
     } else if (arg) {
-        return tgd_fail("usage: tgd usb [on|off|switch]");
+        return tgd_fail("usage: tgd usb [on|off|switch|live-stock|live-tg|mode-live-stock|mode-live-tg|mode-always-stock|mode-always-tg]");
     }
     char cfg[PROP_MAX] = "";
     plat_prop_get("sys.usb.config", cfg, sizeof cfg);
