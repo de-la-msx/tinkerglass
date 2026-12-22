@@ -358,7 +358,7 @@ MiB eMMC block writes in 120 s. With all 17 components suppressed: 265.0 MiB RAM
 used, 7.61% CPU, zero recorded block writes during the 120 s interval. These are
 short samples, not proof of flash endurance, temperature improvement or zero
 writes in normal use. Active PC Display, all stock functions and Windows
-Assistant compatibility are not established. The proposed 0.6.0 revision leaves
+Assistant compatibility are not established. The proposed 0.6.1 revision leaves
 USB untouched, tracks per-setting changes in one atomic configuration save,
 verifies operations and bounds retries, and records the cleanup phase before
 destructive actions. Cleanup interruption is reported, not automatically

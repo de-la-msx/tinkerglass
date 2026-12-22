@@ -13,6 +13,11 @@ done
 "$tmp/mod_test"
 "$tmp/cleanup_test" "$testdir/synthetic-log-list.json"
 
-"$cc" "${flags[@]}" -DTG_HOST -Wno-format-truncation -I"$root/device/sdk" -I"$root/device/runtime/common" \
+# GCC's truncation diagnostic is not supported by every Clang version.
+config_flags=("${flags[@]}" -DTG_HOST)
+if printf 'int main(void) { return 0; }\n' | "$cc" -x c -Werror -Wformat-truncation -fsyntax-only - >/dev/null 2>&1; then
+    config_flags+=(-Wno-format-truncation)
+fi
+"$cc" "${config_flags[@]}" -I"$root/device/sdk" -I"$root/device/runtime/common" \
     "$testdir/config_revision_test.c" "$root/device/runtime/common/tgc.c" -o "$tmp/config_revision_test"
 "$tmp/config_revision_test" "$tmp/config-root"

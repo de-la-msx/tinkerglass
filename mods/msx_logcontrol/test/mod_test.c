@@ -46,7 +46,7 @@ static unsigned mask;
 static int running[N], stops[N], starts[N], reject_start=-1, device_ok=1, marker=1, kernel_calls, icc_calls;
 static int alternate_request;
 static int reject_stop=-1, fail_start_left, fail_stop_left, fail_trace_left;
-static int delayed_stop=-1, wait_stop=-1;
+static int delayed_stop=-1, wait_stop=-1, unverified_stop=-1;
 static int64_t generation[CONTROL_COUNT],clean_generation;
 static unsigned saved_mask;
 static char saved_clean[64]="Off";
@@ -139,6 +139,7 @@ int __system_property_set(const char *key,const char *val){
         stops[i]++;stop_at[i]=now_ms;
         if(i==reject_stop)return -1;
         if(fail_stop_left>0){--fail_stop_left;return -1;}
+        if(i==unverified_stop)return 0;
         if(i==delayed_stop){wait_stop=i;delayed_stop=-1;}else running[i]=0;
         return 0;
     }
@@ -257,6 +258,27 @@ int main(void){
     int bb=target_index(LC_BB);assert(bb>=0);running[bb]=0;assert(mark_owner(LC_BB));
     prior=starts[bb];retry_cleanup_restore(host);pump_controls();
     assert(running[bb]&&starts[bb]==prior+1&&!owned(LC_BB));
+    /* Stop accepted but never verified: cleanup must not restart Blackbox. */
+    unsigned bb_bit=1u<<bb;
+    unverified_stop=bb;mask=bb_bit;prior=stops[bb];controls_changed();pump_controls();
+    assert(stops[bb]==prior+MAX_ATTEMPTS&&owned(LC_BB)&&!(ctrl_known&bb_bit)&&!ctrl_pending);
+    unverified_stop=-1;running[bb]=0;prior=starts[bb];
+    assert(!clean_blackbox(host)); /* nonexistent fixture: exercises the done path */
+    retry_cleanup_restore(host);
+    assert(starts[bb]==prior&&!running[bb]&&owned(LC_BB)&&!ctrl_pending);
+    mask=0;chosen=now_ms;controls_changed();pump_controls();
+    assert(running[bb]&&starts[bb]==prior+1&&start_at[bb]>=chosen+STABLE_MS&&!owned(LC_BB));
+    /* A saved ON that the loader has not sampled also suppresses restoration. */
+    running[bb]=0;assert(mark_owner(LC_BB));prior=starts[bb];
+    mask=bb_bit;save_controls();assert(!(ctrl_wanted&bb_bit));
+    assert(restore_cleanup_blackbox(host)&&starts[bb]==prior&&owned(LC_BB));
+    retry_cleanup_restore(host);
+    /* A hidden OFF must not bypass the ordinary debounce interval. */
+    mask=0;save_controls();chosen=now_ms;
+    assert(restore_cleanup_blackbox(host)&&starts[bb]==prior&&owned(LC_BB));
+    retry_cleanup_restore(host);pump_controls();
+    assert(running[bb]&&starts[bb]==prior+1&&start_at[bb]>=chosen+STABLE_MS&&!owned(LC_BB));
+    puts("PASS cleanup preserves requested Blackbox suppression after unverified stops and hidden edits; OFF remains debounced.");
     puts("PASS unseen edits, request revision guard, durable interruption state, cleanup restore retry.");
     lc_file config;assert(lc_read(cfgpath,&config)&&strstr(config.p,"other=keep"));lc_free(&config);
     puts("PASS cleanup debounce, cancellation, pending Now replacement, repeated Now, next start consumption.");

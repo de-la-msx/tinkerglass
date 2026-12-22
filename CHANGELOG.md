@@ -8,10 +8,11 @@ Newest first.
 
 ### Experimental mods
 
-- LogControl 0.6.0 (Goggles 3 only, optional bench-use alpha): independent service and trace suppression,
+- LogControl 0.6.1 (Goggles 3 only, optional bench-use alpha): independent service and trace suppression,
   a three-second revision-tracked stability window per control, verified service
   dispatch with bounded retries, and conservative old Blackbox session cleanup
-  with a durable interruption record.
+  with a durable interruption record. Cleanup restoration respects the current
+  Blackbox request even after unverified stops; host tests probe compiler flags.
   USB management remains entirely with tinkerglass. Settings 1.6.2 distinguishes logging controls
   from experimental core-service controls. See the mod README and safety notes.
 

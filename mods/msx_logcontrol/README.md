@@ -1,4 +1,4 @@
-# LogControl 0.6.0 (bench-use alpha, review revision)
+# LogControl 0.6.1 (bench-use alpha, review revision)
 
 DJI Goggles 3, firmware 01.00.1600 only. AGPL-3.0-or-later.
 The local 0.5.0 build was tested on TinkerGlass 0.4.0; this review revision is
@@ -46,7 +46,7 @@ active for the stock-state sample. The optimized sample suppressed all 17.
 The initial Blackbox filesystem was 95% full. Reducing redundant writes may
 reduce storage wear, but these samples do not demonstrate eMMC lifetime,
 temperature improvement, zero writes in other conditions, or functional
-compatibility with active PC Display. The new USB-free 0.6.0 revision has not
+compatibility with active PC Display. The new USB-free 0.6.1 revision has not
 yet been tested on hardware.
 
 ## Cleanup
@@ -66,7 +66,9 @@ their stale index entries are eligible; current session, shared system/camera
 logs, upgrade partition, firmware, calibration, counters and cache are retained.
 The shared trees were excluded because a snapshot of open files cannot guarantee
 exclusivity. Blackbox is restored and running state verified if LogControl
-temporarily stops it without settled suppression requested. An outstanding
+temporarily stops it without suppression requested. The final restoration checks the
+current config under its shared lock, even if a stop could not be verified. Pending
+control changes use the regular debounce worker. An outstanding
 restoration marker survives a UI restart. Cleanup restoration failure also
 queues a bounded retry for an owned Blackbox service when suppression is OFF. An interrupted cleanup can leave
 stale index entries. This proposal explicitly requires maintainer review of

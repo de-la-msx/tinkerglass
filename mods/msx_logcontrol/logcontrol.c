@@ -511,8 +511,7 @@ static int restore_owned_guard(const tg_host *h,const char *service,int *guard) 
     TG_LOG(h,ok?TG_INFO:TG_WARN,"%s: %s",service,ok?"verified running":"restore pending; power-cycle if needed");
     return ok;
 }
-static int restore_owned(const tg_host *h,const char *service){return restore_owned_guard(h,service,NULL);}
-static int blackbox_suppressed(void);
+static int restore_cleanup_blackbox(const tg_host *h);
 static int clean_blackbox(const tg_host *h) {
     char device[PROP_VALUE_MAX]={0},before[PROP_VALUE_MAX]={0},state[PROP_VALUE_MAX]={0};
     __system_property_get("ro.product.device",device);
@@ -573,8 +572,7 @@ static int clean_blackbox(const tg_host *h) {
     if(!ok)goto done;
     sync();
 done:
-    if((stopped_by_us||owned(LC_BB))&&!blackbox_suppressed())
-        if(!restore_owned(h,LC_BB))ok=0;
+    if((stopped_by_us||owned(LC_BB))&&!restore_cleanup_blackbox(h))ok=0;
     TG_LOG(h,ok?TG_INFO:TG_WARN,"Clean All Logs: %s; preserved active flight %04d",ok?"old sessions cleaned":"incomplete or refused",plan->latest);
     free_fds(&fds);lc_free(&boot);lc_free(&logs);free(b);free(l);free(plan);
     return ok;
@@ -651,14 +649,30 @@ static int64_t ctrl_due[CONTROL_COUNT],ctrl_boot_until;
 static unsigned ctrl_attempt[CONTROL_COUNT];
 static int ctrl_running;
 
-static int blackbox_suppressed(void) {
+/* A cleanup restore must respect the current request even when all stop
+ * verification attempts failed. Hold the config lock through dispatch, and
+ * leave pending or newly edited settings to the normal debounced worker. */
+static int restore_cleanup_blackbox(const tg_host *h) {
     pthread_mutex_lock(&ctrl_lock);
-    int suppressed=0;
-    for(size_t i=0;i<SERVICE_COUNT;++i)
-        if(!strcmp(targets[i].service,LC_BB))
-            suppressed=!!(ctrl_known&ctrl_applied&(1u<<i));
+    int guard=config_lock(h,LOCK_SH);
+    lc_snapshot snap;
+    if(guard<0||!read_snapshot(h,&snap)){
+        release_config(&guard);
+        pthread_mutex_unlock(&ctrl_lock);
+        TG_LOG(h,TG_WARN,"Cleanup restore deferred: config unavailable");
+        return 0;
+    }
+    int defer=0;
+    for(size_t i=0;i<SERVICE_COUNT;++i)if(!strcmp(targets[i].service,LC_BB)){
+        unsigned bit=1u<<i;
+        defer=!!(snap.mask&bit)||!!(ctrl_pending&bit)||
+              !!((snap.mask^ctrl_wanted)&bit)||snap.rev[i]!=ctrl_revision[i];
+        break;
+    }
     pthread_mutex_unlock(&ctrl_lock);
-    return suppressed;
+    int ok=defer||restore_owned_guard(h,LC_BB,&guard);
+    release_config(&guard);
+    return ok;
 }
 
 /* Return success for exactly one operation. OFF for kernel traces releases
