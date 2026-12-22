@@ -1,4 +1,4 @@
-# LogControl 0.5.1 (bench-use alpha, review revision)
+# LogControl 0.6.0 (bench-use alpha, review revision)
 
 DJI Goggles 3, firmware 01.00.1600 only. AGPL-3.0-or-later.
 The local 0.5.0 build was tested on TinkerGlass 0.4.0; this review revision is
@@ -7,12 +7,20 @@ based on upstream main and leaves its USB implementation untouched.
 17 independent controls, all default OFF. ON requests that LogControl stop the
 selected service or trace; OFF releases suppression. Every setting has its own
 three-second stability window. Moving a toggle back before that window expires
-cancels the pending change, and another setting does not reset its timer.
+cancels the pending change, and another setting does not reset its timer. The paired shared configuration writer
+records one bounded revision per changed LogControl key in the same atomic
+settings write, so even changes between loader polls are observed. This version
+requires its matching TinkerGlass build, not a stand-alone older-runtime mod.
 The menu updates immediately, but the device action waits. On boot we also
 wait for stock startup (at least eight seconds from mod initialization).
 LogControl remembers in boot-local /tmp which Android services it stopped and
 only restarts those. The three kernel monitors require a power cycle to restore
-DJI defaults. Performance Log may re-enable kernel monitoring if left running.
+DJI defaults. Android service changes are verified; trace-stop results are
+checked where supported (ICC only confirms command acceptance). Failed actions
+are retried at three-second intervals, at most three attempts in total. The
+latest requested revision is checked before each dispatch; settings are not
+locked while waiting for init. Exhausted failures appear in Logs; toggle or
+reload to retry. Performance Log may re-enable kernel monitoring if left running.
 
 The six red controls are core DJI services, not simply loggers. Stopping them
 can affect video, radio, head tracking, cooling, charging or other device
@@ -38,7 +46,7 @@ active for the stock-state sample. The optimized sample suppressed all 17.
 The initial Blackbox filesystem was 95% full. Reducing redundant writes may
 reduce storage wear, but these samples do not demonstrate eMMC lifetime,
 temperature improvement, zero writes in other conditions, or functional
-compatibility with active PC Display. The new USB-free 0.5.1 revision has not
+compatibility with active PC Display. The new USB-free 0.6.0 revision has not
 yet been tested on hardware.
 
 ## Cleanup
@@ -46,15 +54,21 @@ yet been tested on hardware.
 Off, Now, After Next Start, After Each Start. Now executes only after the
 selection remains unchanged for three seconds; switching away before the
 deadline cancels it. Scheduled cleanup waits at least 18 seconds on the next
-boot. One-shot requests are consumed under the shared configuration lock
-before execution. A newly selected Now is retained even if a scheduled job is
+boot. One-shot requests are consumed together with a durable phase record under
+the shared configuration lock before execution. The same record advances from
+prepared to deleting to indexes to complete (or a failed stage). On restart a
+previous unfinished job is identified in Logs. A prepared interruption cannot
+have removed files; a deleting or indexes interruption may have left partially
+removed sessions or stale indexes. No automatic replay of consumed one-shots
+and no rollback of deleted files; inspect and explicitly retry if needed. A newly selected Now is retained even if a scheduled job is
 waiting. Deletion is irreversible. Only old Blackbox session directories and
 their stale index entries are eligible; current session, shared system/camera
 logs, upgrade partition, firmware, calibration, counters and cache are retained.
 The shared trees were excluded because a snapshot of open files cannot guarantee
 exclusivity. Blackbox is restored and running state verified if LogControl
 temporarily stops it without settled suppression requested. An outstanding
-restoration marker survives a UI restart. An interrupted cleanup can leave
+restoration marker survives a UI restart. Cleanup restoration failure also
+queues a bounded retry for an owned Blackbox service when suppression is OFF. An interrupted cleanup can leave
 stale index entries. This proposal explicitly requires maintainer review of
 the stock-data modification exception to the existing safety invariant.
 
@@ -67,7 +81,11 @@ management exclusively; its current hardware compatibility remains to be tested.
 
 ## Validation
 
-Native Linux mock tests exercise independent stops/restores and exact ICC command,
-configuration locks and one-shot replacement, independent stability windows,
-cancellation, and old-session index filtering. The patched native/web UI and
+Native Linux tests exercise independent stops/restores and exact ICC command,
+configuration locks, failed-operation retries and their limit, changes hidden
+between loader polls, per-key revision isolation in the real settings writer,
+independent stability windows, cancellation, durable interrupted cleanup
+phases, cleanup restoration retry, busy files inside obsolete session trees
+and old-session index filtering. The open-file snapshot is best-effort, not a
+lock on third-party writers. The cleanup exception still requires approval. The patched native/web UI and
 the current upstream Android build still require build and hardware validation.

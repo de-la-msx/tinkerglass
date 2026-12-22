@@ -31,11 +31,6 @@ static const struct { const char *service; const char *setting; } targets[] = {
     {"upgrade_log", "disable_log_upgrade"},
 };
 
-static int on(const tg_host *h, const char *key) {
-    char value[8] = {0};
-    return h->cfg_get(NULL, key, value, sizeof value) > 0 && (!strcmp(value,"1")||!strcmp(value,"true"));
-}
-
 /* The e3t/zv902 paths and exact zero values were verified on firmware 01.00.1600.
  * DJI sys_perf_exit also writes these values. ICC stop was separately verified. Do not touch cpumon/act. */
 static const struct { const char *setting, *path, *label, *running, *off; } kernel_targets[] = {
@@ -65,6 +60,7 @@ static int read_switch(const char *path, char *out, size_t cap) {
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <stdint.h>
+#include <inttypes.h>
 
 #define LC_CAP (2U * 1024U * 1024U)
 #ifndef LC_ROOT
@@ -114,45 +110,138 @@ static int lc_replace(const char *path,const lc_file *original,const char *p,siz
     if (ok) ok=fwrite(p,1,n,out)==n&&!fflush(out)&&!fsync(fd);
     if (fclose(out)) ok=0;
     if (ok) ok=lc_unchanged(path,original)&&!rename(tmp,path);
+    if (ok) {
+        char dir[PATH_MAX]; snprintf(dir,sizeof dir,"%s",path);
+        char *slash=strrchr(dir,'/'); if(slash)*slash=0;
+        int dfd=open(slash?dir:".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        ok=dfd>=0&&!fsync(dfd); if(dfd>=0)close(dfd);
+    }
     if (!ok) unlink(tmp);
     return ok;
 }
-/* Own config, exact key/value only. Keep all other settings byte-for-byte. */
-static int lc_cfg_replace(const tg_host *h,const char *key,const char *from,const char *to) {
-    char path[PATH_MAX]={0}, lock[PATH_MAX];
-    if (!h->path||h->path(TG_PATH_KIND_CONFIG,NULL,path,sizeof path)<=0) return 0;
-    char *slash=strrchr(path,'/');
-    if(!slash||snprintf(lock,sizeof lock,"%.*s/.lock",(int)(slash-path),path)>=(int)sizeof lock)return 0;
-    int fd=open(lock,O_RDONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0644);
-    if(fd<0)return 0;
-    if(flock(fd,LOCK_EX)){close(fd);return 0;}
-    lc_file f;
-    if (!lc_read(path,&f)){close(fd);return 0;}
-    const char *hit=NULL,*end=NULL,*p=f.p;
-    size_t k=strlen(key), matches=0;
-    while (*p) {
-        const char *e=strchr(p,'\n'); if (!e) e=p+strlen(p);
-        if ((size_t)(e-p)>k&&!memcmp(p,key,k)&&p[k]=='=') {
+/* Values and revisions are read from a single atomic configuration image.
+ * The shared writer records only effective changes in #lc-rev.<key>. */
+#define SERVICE_COUNT (sizeof targets / sizeof targets[0])
+#define CONTROL_COUNT (SERVICE_COUNT + 3)
+#define ALL_CONTROLS ((1u << CONTROL_COUNT) - 1u)
+#define STABLE_MS 3000
+#define BOOT_SETTLE_MS 8000
+#define MAX_ATTEMPTS 3
+#define RETRY_MS 3000
+#define CFG_LIMIT 8190
+enum { CLEAN_OFF, CLEAN_NOW, CLEAN_NEXT, CLEAN_EACH };
+static const char *clean_labels[]={"Off","Now","After Next Start","After Each Start"};
+static const char clean_state_key[]="#lc-clean-state";
+typedef struct {
+    unsigned mask;
+    uint64_t rev[CONTROL_COUNT],clean_rev;
+    int clean;
+    char result[32];
+} lc_snapshot;
+static const char *control_key(size_t i) {
+    if(i<SERVICE_COUNT)return targets[i].setting;
+    if(i<SERVICE_COUNT+2)return kernel_targets[i-SERVICE_COUNT].setting;
+    return "disable_log_icc";
+}
+/* 1 found, 0 absent, -1 ambiguous or invalid; never truncate. */
+static int cfg_value(const char *text,const char *key,char *buf,size_t cap) {
+    size_t k=strlen(key);int found=0;
+    for(const char *p=text;*p;){
+        const char *e=strchr(p,'\n');if(!e)e=p+strlen(p);
+        if((size_t)(e-p)>k&&!memcmp(p,key,k)&&p[k]=='='){
             const char *v=p+k+1,*z=e;
-            if (z>v&&z[-1]=='\r') --z;
-            if ((size_t)(z-v)==strlen(from)&&!memcmp(v,from,z-v)) { hit=v;end=z; }
-            ++matches;
+            if(z>v&&z[-1]=='\r')--z;
+            size_t n=z-v;if(found||n>=cap)return -1;
+            memcpy(buf,v,n);buf[n]=0;found=1;
         }
         p=*e?e+1:e;
     }
-    int ok=0;
-    if (matches==1&&hit) {
-        size_t n=(hit-f.p)+strlen(to)+(f.p+f.n-end);
-        char *buf=malloc(n+1);
-        if (buf) {
-            size_t prefix=hit-f.p;
-            memcpy(buf,f.p,prefix); memcpy(buf+prefix,to,strlen(to));
-            memcpy(buf+prefix+strlen(to),end,f.p+f.n-end);
-            ok=lc_replace(path,&f,buf,n);
+    return found;
+}
+static int cfg_revision(const char *text,const char *key,uint64_t *rev) {
+    char name[96],v[32],*end;
+    int n=snprintf(name,sizeof name,"#lc-rev.%s",key);
+    if(n<0||n>=(int)sizeof name)return 0;
+    int r=cfg_value(text,name,v,sizeof v);*rev=0;
+    if(r<=0)return r==0;
+    errno=0;uintmax_t value=strtoumax(v,&end,10);
+    if(errno||*end||end==v||v[0]<'0'||v[0]>'9'||value>UINT64_MAX)return 0;
+    *rev=(uint64_t)value;return 1;
+}
+static int parse_snapshot(const char *text,lc_snapshot *snap) {
+    memset(snap,0,sizeof *snap);char v[64];
+    for(size_t i=0;i<CONTROL_COUNT;++i){
+        const char *key=control_key(i);
+        int r=cfg_value(text,key,v,sizeof v);
+        if(r<0||!cfg_revision(text,key,&snap->rev[i]))return 0;
+        if(r&&(!strcmp(v,"1")||!strcmp(v,"true")||!strcmp(v,"on")))snap->mask|=1u<<i;
+    }
+    int r=cfg_value(text,"clean_request",v,sizeof v);
+    if(r<0||!cfg_revision(text,"clean_request",&snap->clean_rev))return 0;
+    if(r)for(int i=0;i<4;i++)if(!strcmp(v,clean_labels[i]))snap->clean=i;
+    return cfg_value(text,clean_state_key,snap->result,sizeof snap->result)>=0;
+}
+static int config_path(const tg_host *h,char *path) {
+    return h->path&&h->path(TG_PATH_KIND_CONFIG,NULL,path,PATH_MAX)>0;
+}
+static int config_lock(const tg_host *h,int mode) {
+    char path[PATH_MAX]={0},lock[PATH_MAX];
+    if(!config_path(h,path))return -1;
+    char *slash=strrchr(path,'/');
+    if(!slash||snprintf(lock,sizeof lock,"%.*s/.lock",(int)(slash-path),path)>=(int)sizeof lock)return -1;
+    int fd=open(lock,O_RDONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0644);
+    if(fd<0)return -1;
+    if(flock(fd,mode)){close(fd);return -1;}
+    return fd;
+}
+static void release_config(int *fd) {
+    if(fd&&*fd>=0){close(*fd);*fd=-1;}
+}
+static int read_snapshot(const tg_host *h,lc_snapshot *snap) {
+    char path[PATH_MAX]={0};lc_file f;
+    if(!config_path(h,path))return 0;
+    if(!lc_read(path,&f)){
+        struct stat st;
+        if(!lstat(path,&st)||errno!=ENOENT)return 0;
+        memset(snap,0,sizeof *snap);return 1;
+    }
+    int ok=f.n<=CFG_LIMIT&&strlen(f.p)==f.n&&parse_snapshot(f.p,snap);
+    lc_free(&f);return ok;
+}
+/* Compare request AND revision while holding the same lock as settings saves.
+ * For a one-shot, mark prepared and consume the choice in one durable rename.
+ * Do not change the user's newer choice when recording a result. */
+static int record_cleanup(const tg_host *h,int request,uint64_t revision,
+                          int consume,const char *expected,const char *result) {
+    char path[PATH_MAX]={0};
+    if(!config_path(h,path))return 0;
+    int fd=config_lock(h,LOCK_EX);
+    if(fd<0)return 0;
+    lc_file f;
+    if(!lc_read(path,&f)){close(fd);return 0;}
+    lc_snapshot snap;
+    int ok=f.n<=CFG_LIMIT&&strlen(f.p)==f.n&&parse_snapshot(f.p,&snap)&&
+        (request<0||(snap.clean==request&&snap.clean_rev==revision))&&
+        (!expected||!strcmp(snap.result,expected));
+    if(ok){
+        char *buf=malloc(f.n+128);size_t n=0;
+        if(!buf)ok=0;
+        else{
+            for(const char *p=f.p;*p;){
+                const char *e=strchr(p,'\n');if(e)++e;else e=p+strlen(p);
+                if(strncmp(p,"#lc-clean-state=",16)&&(!consume||strncmp(p,"clean_request=",14))){
+                    size_t len=e-p;memcpy(buf+n,p,len);n+=len;
+                }
+                p=e;
+            }
+            if(n&&buf[n-1]!='\n')buf[n++]='\n';
+            if(consume)n+=(size_t)sprintf(buf+n,"clean_request=Off\n");
+            n+=(size_t)sprintf(buf+n,"%s=%s\n",clean_state_key,result);
+            ok=n<=CFG_LIMIT&&lc_replace(path,&f,buf,n);
             free(buf);
         }
     }
-    lc_free(&f); close(fd); return ok;
+    lc_free(&f);close(fd);return ok;
 }
 
 /* Small bounded JSON reader. Only top-level array objects are edited; all
@@ -391,7 +480,7 @@ static int mark_owner(const char *service) {
 static void unmark_owner(const char *service) {
     char path[PATH_MAX];if(owner_path(service,path,sizeof path))unlink(path);
 }
-static int stop_owned(const tg_host *h,const char *service) {
+static int stop_owned_guard(const tg_host *h,const char *service,int *guard) {
     char state[PROP_VALUE_MAX];service_state(service,state);
     if(!strcmp(state,"stopped"))return 1;
     if(strcmp(state,"running")&&strcmp(state,"restarting")) {
@@ -403,19 +492,26 @@ static int stop_owned(const tg_host *h,const char *service) {
         if(!was)unmark_owner(service);
         TG_LOG(h,TG_WARN,"%s: stop rejected",service);return 0;
     }
+    release_config(guard); /* allow edits while init finishes */
     int ok=wait_service(service,"stopped");
     TG_LOG(h,ok?TG_INFO:TG_WARN,"%s: %s",service,ok?"verified stopped":"stop not verified");
     return ok;
 }
-static int restore_owned(const tg_host *h,const char *service) {
+static int stop_owned(const tg_host *h,const char *service){return stop_owned_guard(h,service,NULL);}
+static int restore_owned_guard(const tg_host *h,const char *service,int *guard) {
     if(!owned(service))return 1;
     char state[PROP_VALUE_MAX];service_state(service,state);
     int ok=!strcmp(state,"running");
-    if(!ok)ok=!__system_property_set("ctl.start",service)&&wait_service(service,"running");
+    if(!ok){
+        int sent=!__system_property_set("ctl.start",service);
+        release_config(guard);
+        ok=sent&&wait_service(service,"running");
+    }
     if(ok)unmark_owner(service);
     TG_LOG(h,ok?TG_INFO:TG_WARN,"%s: %s",service,ok?"verified running":"restore pending; power-cycle if needed");
     return ok;
 }
+static int restore_owned(const tg_host *h,const char *service){return restore_owned_guard(h,service,NULL);}
 static int blackbox_suppressed(void);
 static int clean_blackbox(const tg_host *h) {
     char device[PROP_VALUE_MAX]={0},before[PROP_VALUE_MAX]={0},state[PROP_VALUE_MAX]={0};
@@ -449,6 +545,9 @@ static int clean_blackbox(const tg_host *h) {
     }
     if(latest_flight()!=plan->latest||!lc_unchanged(LC_ROOT "/info/boot_list.json",&boot)||
         !lc_unchanged(LC_ROOT "/info/log_list.json",&logs))ok=0;
+    /* Persist the destructive phase before touching a session. A power cut
+     * during the earlier prepared phase cannot have deleted any files. */
+    if(ok&&!record_cleanup(h,-1,0,0,"prepared","deleting"))ok=0;
     rewinddir(d);
     while(ok&&(e=lc_next_dir(d,&ok))) {
         int n=flight_name(e->d_name);if(!n||n>=plan->latest)continue;
@@ -466,6 +565,7 @@ static int clean_blackbox(const tg_host *h) {
     }
     closedir(d);
     if(!ok)goto done;
+    if(!record_cleanup(h,-1,0,0,"deleting","indexes")){ok=0;goto done;}
     /* Files first: an interrupted operation may leave stale index entries,
      * but must never reference a different or active flight by renumbering. */
     if(strcmp(l,logs.p)&&!lc_replace(LC_ROOT "/info/log_list.json",&logs,l,strlen(l)))ok=0;
@@ -527,19 +627,6 @@ static int stop_icc(const tg_host *h) {
     TG_LOG(h,ok?TG_INFO:TG_WARN,"ICC Monitor: %s (verify via log growth)",ok?"stop accepted":"stop failed");
     return ok;
 }
-#define SERVICE_COUNT (sizeof targets / sizeof targets[0])
-#define CONTROL_COUNT (SERVICE_COUNT + 3)
-#define ALL_CONTROLS ((1u << CONTROL_COUNT) - 1u)
-#define STABLE_MS 3000
-#define BOOT_SETTLE_MS 8000
-
-static unsigned controls_snapshot(const tg_host *h) {
-    unsigned mask=0;size_t n=sizeof targets/sizeof targets[0];
-    for(size_t i=0;i<n;i++)if(on(h,targets[i].setting))mask|=1u<<i;
-    for(size_t i=0;i<sizeof kernel_targets/sizeof kernel_targets[0];i++)if(on(h,kernel_targets[i].setting))mask|=1u<<(n+i);
-    if(on(h,"disable_log_icc"))mask|=1u<<(n+2);
-    return mask;
-}
 /* Time since boot cannot jump when the clock is set. Each changed bit gets
  * its own deadline. A return to the applied state cancels its pending job. */
 static int64_t monotonic_ms(void) {
@@ -557,169 +644,180 @@ static int wait_until(int64_t deadline) {
     return !nanosleep(&t, NULL) || errno == EINTR;
 }
 
-static pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;
-static unsigned ctrl_wanted, ctrl_applied, ctrl_known, ctrl_pending;
-static int64_t ctrl_due[CONTROL_COUNT], ctrl_boot_until;
+static pthread_mutex_t ctrl_lock=PTHREAD_MUTEX_INITIALIZER;
+static unsigned ctrl_wanted,ctrl_applied,ctrl_known,ctrl_pending;
+static uint64_t ctrl_revision[CONTROL_COUNT];
+static int64_t ctrl_due[CONTROL_COUNT],ctrl_boot_until;
+static unsigned ctrl_attempt[CONTROL_COUNT];
 static int ctrl_running;
 
 static int blackbox_suppressed(void) {
     pthread_mutex_lock(&ctrl_lock);
-    int suppressed = 0;
-    for (size_t i = 0; i < SERVICE_COUNT; ++i)
-        if (!strcmp(targets[i].service, LC_BB))
-            suppressed = !!(ctrl_applied & (1u << i));
+    int suppressed=0;
+    for(size_t i=0;i<SERVICE_COUNT;++i)
+        if(!strcmp(targets[i].service,LC_BB))
+            suppressed=!!(ctrl_known&ctrl_applied&(1u<<i));
     pthread_mutex_unlock(&ctrl_lock);
     return suppressed;
 }
 
-/* Caller holds maintenance_lock; only settled bits may affect services. */
-static void apply_controls(const tg_host *h, unsigned mask, unsigned ready) {
+/* Return success for exactly one operation. OFF for kernel traces releases
+ * suppression only; restoring their stock state still requires a power cycle. */
+static int apply_control(const tg_host *h,size_t i,int wanted,int *guard) {
     char dev[PROP_VALUE_MAX]={0};__system_property_get("ro.product.device",dev);
-    if(strcmp(dev,"e3t_zv902"))return;
-    for(size_t i=SERVICE_COUNT;i>0;i--)
-        if((ready&(1u<<(i-1)))&&!(mask&(1u<<(i-1))))restore_owned(h,targets[i-1].service);
-    for(size_t i=0;i<SERVICE_COUNT;i++)
-        if((ready&mask)&(1u<<i))stop_owned(h,targets[i].service);
-    unsigned traces = ready & mask & ~((1u << SERVICE_COUNT) - 1u);
-    char perf[PROP_VALUE_MAX]={0};
-    __system_property_get("init.svc.sys_perf_log",perf);
-    if(traces&&!strcmp(perf,"running"))
-        TG_LOG(h,TG_WARN,"Performance Log running; it may re-enable kernel tracing");
-    for(size_t i=0;i<sizeof kernel_targets/sizeof kernel_targets[0];++i)
-        if(traces&(1u<<(SERVICE_COUNT+i)))stop_kernel_switch(h,i);
-    if(traces&(1u<<(SERVICE_COUNT+2)))stop_icc(h);
+    if(strcmp(dev,"e3t_zv902"))return 0;
+    if(i<SERVICE_COUNT)return wanted?stop_owned_guard(h,targets[i].service,guard):restore_owned_guard(h,targets[i].service,guard);
+    if(!wanted)return 1;
+    char perf[PROP_VALUE_MAX]={0};service_state("sys_perf_log",perf);
+    if(!strcmp(perf,"running"))TG_LOG(h,TG_WARN,"Performance Log running; it may re-enable kernel tracing");
+    return i<SERVICE_COUNT+2?stop_kernel_switch(h,i-SERVICE_COUNT):stop_icc(h);
 }
 
-/* Caller holds ctrl_lock. Boot initialization waits eight seconds; edits
- * also have to remain untouched for their own full three-second interval. */
-static void update_controls_locked(unsigned wanted, int64_t now, int initial) {
-    unsigned changed = initial ? ALL_CONTROLS : (wanted ^ ctrl_wanted);
-    if (initial) {
-        ctrl_known = 0;
-        ctrl_boot_until = now + BOOT_SETTLE_MS;
-    }
-    ctrl_wanted = wanted;
-    for (size_t i=0;i<CONTROL_COUNT;++i) {
+/* Caller holds ctrl_lock. Revisions detect even changes which returned to
+ * the previously observed value before the loader sampled the file. */
+static void update_controls_locked(const lc_snapshot *snap,int64_t now,int initial) {
+    if(initial){ctrl_known=0;ctrl_boot_until=now+BOOT_SETTLE_MS;}
+    unsigned changed=initial?ALL_CONTROLS:(snap->mask^ctrl_wanted);
+    ctrl_wanted=snap->mask;
+    for(size_t i=0;i<CONTROL_COUNT;++i){
         unsigned bit=1u<<i;
-        if (!(changed & bit)) continue;
-        if ((ctrl_known & bit) && !((ctrl_applied ^ wanted) & bit)) {
-            ctrl_pending &= ~bit;
-            continue;
+        if(ctrl_revision[i]!=snap->rev[i])changed|=bit;
+        ctrl_revision[i]=snap->rev[i];
+        if(!(changed&bit))continue;
+        ctrl_attempt[i]=0;
+        if((ctrl_known&bit)&&!((ctrl_applied^ctrl_wanted)&bit)){
+            ctrl_pending&=~bit;continue;
         }
-        ctrl_pending |= bit;
+        ctrl_pending|=bit;
         int64_t due=now+(initial?BOOT_SETTLE_MS:STABLE_MS);
         ctrl_due[i]=due>ctrl_boot_until?due:ctrl_boot_until;
     }
 }
-
+static int refresh_controls_locked(const tg_host *h,int64_t *now) {
+    lc_snapshot snap;
+    if(!read_snapshot(h,&snap)||(*now=monotonic_ms())<0)return 0;
+    update_controls_locked(&snap,*now,0);return 1;
+}
 static void *stop_worker(void *arg) {
     const tg_host *h=arg;
-    for (;;) {
+    for(;;){
         pthread_mutex_lock(&ctrl_lock);
-        if (!ctrl_pending) { ctrl_running=0;pthread_mutex_unlock(&ctrl_lock);return NULL; }
+        if(!ctrl_pending){ctrl_running=0;pthread_mutex_unlock(&ctrl_lock);return NULL;}
         int64_t due=INT64_MAX;
-        for (size_t i=0;i<CONTROL_COUNT;++i)
-            if ((ctrl_pending&(1u<<i))&&ctrl_due[i]<due)due=ctrl_due[i];
+        for(size_t i=0;i<CONTROL_COUNT;++i)
+            if((ctrl_pending&(1u<<i))&&ctrl_due[i]<due)due=ctrl_due[i];
         pthread_mutex_unlock(&ctrl_lock);
-        if (!wait_until(due)) {
-            pthread_mutex_lock(&ctrl_lock);ctrl_running=0;pthread_mutex_unlock(&ctrl_lock);
-            TG_LOG(h,TG_WARN,"Control timer failed; no further changes applied");return NULL;
-        }
+        if(!wait_until(due))break;
         int64_t wake=monotonic_ms();
         if(wake>=0&&wake<due)continue;
         pthread_mutex_lock(&maintenance_lock);
         pthread_mutex_lock(&ctrl_lock);
-        int64_t now=monotonic_ms();
-        if (now<0) {
+        int64_t now;
+        /* Serialize the final decision and dispatch against configuration saves.
+         * Release the file lock before waiting for a service to settle. */
+        int guard=config_lock(h,LOCK_SH);
+        if(guard<0||!refresh_controls_locked(h,&now)){
+            release_config(&guard);
             ctrl_running=0;pthread_mutex_unlock(&ctrl_lock);pthread_mutex_unlock(&maintenance_lock);
-            TG_LOG(h,TG_WARN,"Control clock unavailable");return NULL;
+            TG_LOG(h,TG_WARN,"Control config/clock unavailable; no further changes applied");return NULL;
         }
-        /* An edit can reach the config file before the loader callback. */
-        update_controls_locked(controls_snapshot(h),now,0);
-        unsigned ready=0;
-        for (size_t i=0;i<CONTROL_COUNT;++i)
-            if ((ctrl_pending&(1u<<i))&&ctrl_due[i]<=now)ready|=1u<<i;
-        ctrl_applied=(ctrl_applied&~ready)|(ctrl_wanted&ready);
-        ctrl_known|=ready;ctrl_pending&=~ready;
-        unsigned applied=ctrl_applied;
+        /* Select only ONE ready control, restoring in reverse service order.
+         * Re-read the live settings again before selecting the next control. */
+        size_t selected=CONTROL_COUNT;
+        for(size_t j=CONTROL_COUNT;j>0;--j){
+            size_t i=j-1;unsigned bit=1u<<i;
+            if((ctrl_pending&bit)&&!(ctrl_wanted&bit)&&ctrl_due[i]<=now){selected=i;break;}
+        }
+        if(selected==CONTROL_COUNT)for(size_t i=0;i<CONTROL_COUNT;++i){
+            unsigned bit=1u<<i;
+            if((ctrl_pending&ctrl_wanted&bit)&&ctrl_due[i]<=now){selected=i;break;}
+        }
+        if(selected==CONTROL_COUNT){
+            release_config(&guard);
+            pthread_mutex_unlock(&ctrl_lock);pthread_mutex_unlock(&maintenance_lock);continue;
+        }
+        size_t i=selected;unsigned bit=1u<<i;int wanted=!!(ctrl_wanted&bit);
+        uint64_t rev=ctrl_revision[i];
+        ctrl_known&=~bit; /* physical state can now change */
         pthread_mutex_unlock(&ctrl_lock);
-        if (ready) apply_controls(h,applied,ready);
+        int ok=apply_control(h,i,wanted,&guard);
+        release_config(&guard);
+        pthread_mutex_lock(&ctrl_lock);
+        int fresh=refresh_controls_locked(h,&now);
+        int same=ctrl_revision[i]==rev&&!!(ctrl_wanted&bit)==wanted;
+        if(ok){
+            ctrl_applied=(ctrl_applied&~bit)|(wanted?bit:0);
+            ctrl_known|=bit;
+        }
+        if(fresh&&same){
+            if(ok){ctrl_pending&=~bit;ctrl_attempt[i]=0;}
+            else if(++ctrl_attempt[i]>=MAX_ATTEMPTS){
+                ctrl_pending&=~bit;
+                TG_LOG(h,TG_WARN,"%s: failed after %u attempts; toggle or reload to retry",control_key(i),MAX_ATTEMPTS);
+            }else ctrl_due[i]=now+RETRY_MS;
+        }
+        /* A superseding request keeps its independent deadline. A failed
+         * action must never set the applied bit or discard the new request. */
+        if(!fresh){ctrl_running=0;pthread_mutex_unlock(&ctrl_lock);pthread_mutex_unlock(&maintenance_lock);
+            TG_LOG(h,TG_WARN,"Control state not readable after operation; reload to reconcile");return NULL;}
+        pthread_mutex_unlock(&ctrl_lock);
         pthread_mutex_unlock(&maintenance_lock);
     }
+    pthread_mutex_lock(&ctrl_lock);ctrl_running=0;pthread_mutex_unlock(&ctrl_lock);
+    TG_LOG(h,TG_WARN,"Control timer failed; no further changes applied");return NULL;
 }
-static void queue_controls(const tg_host *h,int initial) {
-    int64_t now=monotonic_ms();
-    if(now<0){TG_LOG(h,TG_WARN,"Control clock unavailable; no changes");return;}
-    pthread_mutex_lock(&ctrl_lock);
-    update_controls_locked(controls_snapshot(h),now,initial);
+static void start_controls_locked(const tg_host *h) {
     if(ctrl_pending&&!ctrl_running){
         pthread_t tid;ctrl_running=1;
         if(pthread_create(&tid,NULL,stop_worker,(void *)h)){ctrl_running=0;TG_LOG(h,TG_WARN,"Control worker creation failed");}
         else pthread_detach(tid);
     }
+}
+static void queue_controls(const tg_host *h,int initial) {
+    int64_t now;lc_snapshot snap;
+    pthread_mutex_lock(&ctrl_lock);
+    if(!read_snapshot(h,&snap)||(now=monotonic_ms())<0){
+        pthread_mutex_unlock(&ctrl_lock);TG_LOG(h,TG_WARN,"Control settings unavailable; no changes");return;
+    }
+    update_controls_locked(&snap,now,initial);
+    start_controls_locked(h);
+    pthread_mutex_unlock(&ctrl_lock);
+}
+/* Cleanup's temporary stop participates in the same bounded restore worker.
+ * Only retry a service we own and which the user is not suppressing. */
+static void retry_cleanup_restore(const tg_host *h) {
+    pthread_mutex_lock(&ctrl_lock);
+    int64_t now;
+    if(refresh_controls_locked(h,&now)&&owned(LC_BB))
+        for(size_t i=0;i<SERVICE_COUNT;++i)if(!strcmp(targets[i].service,LC_BB)){
+            unsigned bit=1u<<i;
+            if(!(ctrl_wanted&bit)){
+                ctrl_known&=~bit;
+                if(!(ctrl_pending&bit)){ctrl_pending|=bit;ctrl_attempt[i]=0;ctrl_due[i]=now+RETRY_MS;}
+                start_controls_locked(h);
+            }
+            break;
+        }
     pthread_mutex_unlock(&ctrl_lock);
 }
 
 static const tg_host *mod_host;
 static int last_clean;
-enum { CLEAN_OFF, CLEAN_NOW, CLEAN_NEXT, CLEAN_EACH };
-static const char *clean_labels[]={"Off","Now","After Next Start","After Each Start"};
-static int clean_choice(const tg_host *h) {
-    char v[64]={0};
-    if(h->cfg_get(NULL,"clean_request",v,sizeof v)>0)
-        for(int i=0;i<4;i++)if(!strcmp(v,clean_labels[i]))return i;
-    return 0;
-}
-/* /tmp is the goggles' tmpfs. Marker lasts across UI reloads, not boots.
- * Scheduled cleanup is only queued once per boot. */
+static uint64_t last_clean_rev;
+/* /tmp lasts across UI reloads, not boots. Scheduled cleanup is queued once. */
 static int first_start_this_boot(void) {
     int fd=open("/tmp/msx-logcontrol-v040.boot",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if(fd<0)return 0;
     close(fd);return 1;
 }
-
 static pthread_mutex_t clean_job_lock=PTHREAD_MUTEX_INITIALIZER;
 static int clean_pending,clean_queued;
+static uint64_t clean_revision;
 static int64_t clean_due;
-static void *clean_worker(void *arg) {
-    const tg_host *h=arg;
-    for(;;){
-        pthread_mutex_lock(&clean_job_lock);
-        if(!clean_queued){clean_pending=0;pthread_mutex_unlock(&clean_job_lock);return NULL;}
-        int64_t due=clean_due;
-        pthread_mutex_unlock(&clean_job_lock);
-        if(!wait_until(due)){
-            pthread_mutex_lock(&clean_job_lock);clean_pending=0;pthread_mutex_unlock(&clean_job_lock);
-            TG_LOG(h,TG_WARN,"Cleanup timer failed; nothing deleted");return NULL;
-        }
-        int64_t wake=monotonic_ms();
-        if(wake>=0&&wake<due)continue;
-        pthread_mutex_lock(&maintenance_lock);
-        pthread_mutex_lock(&clean_job_lock);
-        int64_t now=monotonic_ms();
-        int request=clean_queued;
-        int run=request&&now>=0&&now>=clean_due;
-        if(run){
-            clean_queued=CLEAN_OFF;
-            run=clean_choice(h)==request;
-            if(run&&(request==CLEAN_NEXT||request==CLEAN_NOW)){
-                run=lc_cfg_replace(h,"clean_request",clean_labels[request],clean_labels[CLEAN_OFF]);
-                if(run)last_clean=CLEAN_OFF;
-                else TG_LOG(h,TG_WARN,"Cleanup request could not be consumed; nothing deleted.");
-            }
-        }
-        if(now<0){clean_pending=0;pthread_mutex_unlock(&clean_job_lock);pthread_mutex_unlock(&maintenance_lock);return NULL;}
-        pthread_mutex_unlock(&clean_job_lock);
-        if(run)clean_blackbox(h);
-        pthread_mutex_unlock(&maintenance_lock);
-    }
-}
-/* Caller holds clean_job_lock. Every new Now starts a fresh stability window;
- * a pending scheduled request is replaced, not executed early. */
-static void queue_clean_locked(const tg_host *h,int request) {
-    int64_t now=monotonic_ms();
-    if(now<0){TG_LOG(h,TG_WARN,"Cleanup clock unavailable; nothing deleted");return;}
-    clean_queued=request;
+static void *clean_worker(void *arg);
+static void queue_clean_locked(const tg_host *h,int request,uint64_t rev,int64_t now) {
+    if(now<0)return;
+    clean_queued=request;clean_revision=rev;
     clean_due=now+(request==CLEAN_NOW?STABLE_MS:18000);
     if(clean_pending)return;
     pthread_t tid;clean_pending=1;
@@ -727,14 +825,62 @@ static void queue_clean_locked(const tg_host *h,int request) {
         clean_pending=0;clean_queued=CLEAN_OFF;TG_LOG(h,TG_WARN,"Cleanup worker creation failed");
     }else pthread_detach(tid);
 }
+static void observe_clean_locked(const tg_host *h,const lc_snapshot *snap,int64_t now) {
+    int changed=last_clean!=snap->clean||last_clean_rev!=snap->clean_rev;
+    last_clean=snap->clean;last_clean_rev=snap->clean_rev;
+    if(changed&&snap->clean==CLEAN_NOW)queue_clean_locked(h,CLEAN_NOW,snap->clean_rev,now);
+    else if(changed)clean_queued=CLEAN_OFF;
+}
+static void *clean_worker(void *arg) {
+    const tg_host *h=arg;
+    for(;;){
+        pthread_mutex_lock(&clean_job_lock);
+        if(!clean_queued){clean_pending=0;pthread_mutex_unlock(&clean_job_lock);return NULL;}
+        int64_t due=clean_due;
+        pthread_mutex_unlock(&clean_job_lock);
+        if(!wait_until(due))break;
+        int64_t wake=monotonic_ms();if(wake>=0&&wake<due)continue;
+        pthread_mutex_lock(&maintenance_lock);
+        pthread_mutex_lock(&clean_job_lock);
+        int64_t now;lc_snapshot snap;
+        if(!read_snapshot(h,&snap)||(now=monotonic_ms())<0){
+            clean_pending=0;clean_queued=CLEAN_OFF;
+            pthread_mutex_unlock(&clean_job_lock);pthread_mutex_unlock(&maintenance_lock);
+            TG_LOG(h,TG_WARN,"Cleanup config/clock unavailable; nothing deleted");return NULL;
+        }
+        observe_clean_locked(h,&snap,now);
+        int request=clean_queued;
+        int run=request&&now>=clean_due;
+        if(run){
+            int consume=request!=CLEAN_EACH;
+            uint64_t rev=clean_revision;
+            clean_queued=CLEAN_OFF;
+            run=record_cleanup(h,request,rev,consume,NULL,"prepared");
+            if(run&&consume)last_clean=CLEAN_OFF;
+            if(!run)TG_LOG(h,TG_WARN,"Cleanup request changed or could not be recorded; nothing deleted");
+        }
+        pthread_mutex_unlock(&clean_job_lock);
+        if(run){
+            int ok=clean_blackbox(h);
+            lc_snapshot result;
+            if(!read_snapshot(h,&result)||
+                !record_cleanup(h,-1,0,0,result.result,ok?"complete":
+                    !strcmp(result.result,"prepared")?"refused-before-delete":
+                    !strcmp(result.result,"indexes")?"incomplete-indexes":"incomplete-deleting"))
+                TG_LOG(h,TG_WARN,"Cleanup completion could not be recorded; inspect before retrying");
+            retry_cleanup_restore(h);
+        }
+        pthread_mutex_unlock(&maintenance_lock);
+    }
+    pthread_mutex_lock(&clean_job_lock);clean_pending=0;clean_queued=CLEAN_OFF;pthread_mutex_unlock(&clean_job_lock);
+    TG_LOG(h,TG_WARN,"Cleanup timer failed; nothing deleted");return NULL;
+}
 __attribute__((visibility("default"))) void tg_mod_changed(int what) {
     if(!mod_host||!(what&TG_CHANGED_CONFIG))return;
     const tg_host *h=mod_host;
     pthread_mutex_lock(&clean_job_lock);
-    int clean=clean_choice(h),prev_clean=last_clean;
-    last_clean=clean;
-    if(clean!=prev_clean&&clean==CLEAN_NOW)queue_clean_locked(h,CLEAN_NOW);
-    else if(clean!=prev_clean&&clean_queued)clean_queued=CLEAN_OFF;
+    lc_snapshot snap;int64_t now;
+    if(read_snapshot(h,&snap)&&(now=monotonic_ms())>=0)observe_clean_locked(h,&snap,now);
     pthread_mutex_unlock(&clean_job_lock);
     queue_controls(h,0);
 }
@@ -742,12 +888,23 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *h) {
     char device[PROP_VALUE_MAX]={0};__system_property_get("ro.product.device",device);
     if(strcmp(device,"e3t_zv902"))return 0;
     mod_host=h;
-    last_clean=clean_choice(h);
-    if(first_start_this_boot()){
-        pthread_mutex_lock(&clean_job_lock);
-        if(last_clean==CLEAN_NEXT||last_clean==CLEAN_EACH)queue_clean_locked(h,last_clean);
-        else if(last_clean==CLEAN_NOW&&lc_cfg_replace(h,"clean_request","Now","Off"))last_clean=CLEAN_OFF;
-        pthread_mutex_unlock(&clean_job_lock);
+    lc_snapshot snap;int64_t now;
+    if(read_snapshot(h,&snap)&&(now=monotonic_ms())>=0){
+        last_clean=snap.clean;last_clean_rev=snap.clean_rev;
+        const char *interrupted=!strcmp(snap.result,"prepared")?"interrupted-before-delete":
+            !strcmp(snap.result,"deleting")?"interrupted-deleting":
+            !strcmp(snap.result,"indexes")?"interrupted-indexes":NULL;
+        if(interrupted){
+            TG_LOG(h,TG_WARN,"Previous cleanup %s; inspect before requesting cleanup again",interrupted);
+            if(!record_cleanup(h,-1,0,0,snap.result,interrupted))
+                TG_LOG(h,TG_WARN,"Could not record interrupted cleanup");
+        }
+        if(first_start_this_boot()){
+            pthread_mutex_lock(&clean_job_lock);
+            if(last_clean==CLEAN_NEXT||last_clean==CLEAN_EACH)queue_clean_locked(h,last_clean,last_clean_rev,now);
+            else if(last_clean==CLEAN_NOW&&record_cleanup(h,last_clean,last_clean_rev,1,NULL,"cancelled-on-restart"))last_clean=CLEAN_OFF;
+            pthread_mutex_unlock(&clean_job_lock);
+        }
     }
     queue_controls(h,1);
     return 0;

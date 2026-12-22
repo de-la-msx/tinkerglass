@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -744,10 +745,39 @@ int tgc_cfg_set(const char *mod, int count, const char *const *keys, const char 
     tgc_mkdirs(dir, 0755);
     tgc_join(lock, sizeof lock, TG_PATH_CONFIG, ".lock");
     int lfd = open(lock, O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
-    if (lfd >= 0) flock(lfd, LOCK_EX);
+    int track = !strcmp(mod, "msx_logcontrol");
+    if (lfd < 0 && track) return -1;
+    if (lfd >= 0 && flock(lfd, LOCK_EX) && track) { close(lfd); return -1; }
     cfg_path(mod, p, sizeof p);
     char old[8192] = "", out[8192], cur[TGC_CFG_VALUE];
-    tgc_read(p, old, sizeof old);
+    long nr = tgc_read(p, old, sizeof old);
+    if (track && ((nr < 0 && errno != ENOENT) || nr >= (long)sizeof old - 1 || (nr >= 0 && strlen(old) != (size_t)nr))) {
+        close(lfd); errno = EIO; return -1;
+    }
+    /* LogControl needs to distinguish A->B->A saves even if its loader has
+     * only observed A. Keep a bounded counter per changed key in the SAME
+     * atomic configuration replacement, never a separate flash write. */
+    char revkey[MAXK][96];
+    uint64_t revision[MAXK] = {0};
+    int changed[MAXK] = {0};
+    if (track) for (int i = 0; i < count; ++i) {
+        char normalized[TGC_CFG_VALUE], rev[32], *end;
+        int n = snprintf(revkey[i], sizeof revkey[i], "#lc-rev.%s", keys[i]);
+        if (n < 0 || n >= (int)sizeof revkey[i]) { close(lfd); errno = EINVAL; return -1; }
+        for (int j = 0; j < i; ++j)
+            if (!strcmp(keys[i], keys[j])) { close(lfd); errno = EINVAL; return -1; }
+        int had = cfg_stored(old, keys[i], cur, sizeof cur);
+        tgc_cfg_normalize(&f[i], had ? cur : f[i].def, normalized, sizeof normalized);
+        changed[i] = strcmp(normalized, val[i]) != 0;
+        if (changed[i] && cfg_stored(old, revkey[i], rev, sizeof rev)) {
+            errno = 0;
+            uintmax_t value = strtoumax(rev, &end, 10);
+            if (errno || *end || end == rev || rev[0] < '0' || rev[0] > '9' || value >= UINT64_MAX) {
+                close(lfd); errno = EINVAL; return -1;
+            }
+            revision[i] = (uint64_t)value;
+        }
+    }
     for (int i = 0; i < count && reload; i++) {
         if (f[i].live) continue;
         int had = cfg_stored(old, keys[i], cur, sizeof cur);
@@ -775,13 +805,21 @@ int tgc_cfg_set(const char *mod, int count, const char *const *keys, const char 
             size_t kl = strlen(keys[i]);
             if (!strncmp(line, keys[i], kl) && line[kl] == '=') mine = i;
         }
-        if (mine < 0) { if (*line) len += (size_t)snprintf(out + len, sizeof out - len, "%s\n", line); }
+        int oldrev = 0;
+        if (track) for (int i = 0; i < count; ++i) {
+            size_t kl = strlen(revkey[i]);
+            if (changed[i] && !strncmp(line, revkey[i], kl) && line[kl] == '=') oldrev = 1;
+        }
+        if (oldrev) { /* replaced below */ }
+        else if (mine < 0) { if (*line) len += (size_t)snprintf(out + len, sizeof out - len, "%s\n", line); }
         else if (!done[mine]++) len += (size_t)snprintf(out + len, sizeof out - len, "%s=%s\n", keys[mine], val[mine]);
         line = nl ? nl + 1 : NULL;
     }
     for (int i = 0; i < count && len < sizeof out; i++)
         if (!done[i]) len += (size_t)snprintf(out + len, sizeof out - len, "%s=%s\n", keys[i], val[i]);
-    if (len >= sizeof out) { errno = EFBIG; rc = -1; }
+    if (track) for (int i = 0; i < count && len < sizeof out; ++i)
+        if (changed[i]) len += (size_t)snprintf(out + len, sizeof out - len, "%s=%" PRIu64 "\n", revkey[i], revision[i]+1);
+    if (len >= sizeof out || (track && len >= sizeof out - 1)) { errno = EFBIG; rc = -1; }
     else rc = tgc_write_atomic(p, out, len, 0644);
     if (lfd >= 0) close(lfd);
     return rc;

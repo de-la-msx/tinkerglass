@@ -45,6 +45,11 @@ static const tg_host *host;
 static unsigned mask;
 static int running[N], stops[N], starts[N], reject_start=-1, device_ok=1, marker=1, kernel_calls, icc_calls;
 static int alternate_request;
+static int reject_stop=-1, fail_start_left, fail_stop_left, fail_trace_left;
+static int delayed_stop=-1, wait_stop=-1;
+static int64_t generation[CONTROL_COUNT],clean_generation;
+static unsigned saved_mask;
+static char saved_clean[64]="Off";
 static int64_t now_ms,stop_at[N],start_at[N];
 static int64_t event_at;
 static void (*event_fn)(void);
@@ -64,23 +69,38 @@ static int fake_create(pthread_t *tid,const pthread_attr_t*a,void *(*fn)(void*),
 static int fake_detach(pthread_t t){(void)t;return 0;}
 static void pump_clean(void){assert(clean_fn);void *(*fn)(void*)=clean_fn;clean_fn=NULL;fn(clean_arg);}
 static void pump_controls(void){assert(ctrl_fn);void *(*fn)(void*)=ctrl_fn;ctrl_fn=NULL;fn(ctrl_arg);}
-static void settings(const char *clean){
-    FILE *f=fopen(cfgpath,"w");assert(f);fprintf(f,"clean_request=%s\nother=keep\n",clean);assert(!fclose(f));
-}
-static int cfg(const char *mod,const char *key,char *out,int n){
-    (void)mod;
-    for(size_t i=0;i<N;i++)if(!strcmp(key,targets[i].setting))return snprintf(out,n,"%d",!!(mask&(1u<<i)));
-    for(size_t i=0;i<2;i++)if(!strcmp(key,kernel_targets[i].setting))return snprintf(out,n,"%d",!!(mask&(1u<<(N+i))));
-    if(!strcmp(key,"disable_log_icc"))return snprintf(out,n,"%d",!!(mask&(1u<<(N+2))));
-    FILE *f=fopen(cfgpath,"r");if(!f)return -1;
-    char line[256];int rc=-1;size_t l=strlen(key);
-    while(fgets(line,sizeof line,f))if(!strncmp(line,key,l)&&line[l]=='='){
-        line[strcspn(line,"\r\n")]=0;rc=snprintf(out,n,"%s",line+l+1);break;
+static void save_settings(const char *clean) {
+    char prev[32]="";lc_snapshot before;
+    if(read_snapshot(host,&before)){
+        snprintf(prev,sizeof prev,"%s",before.result);
+        snprintf(saved_clean,sizeof saved_clean,"%s",clean_labels[before.clean]);
+        clean_generation=before.clean_rev;
     }
-    fclose(f);return rc;
+    for(size_t i=0;i<CONTROL_COUNT;++i)if((saved_mask^mask)&(1u<<i))++generation[i];
+    saved_mask=mask;
+    if(strcmp(saved_clean,clean))++clean_generation;
+    snprintf(saved_clean,sizeof saved_clean,"%s",clean);
+    FILE *f=fopen(cfgpath,"w");assert(f);
+    for(size_t i=0;i<CONTROL_COUNT;++i)fprintf(f,"%s=%d\n#lc-rev.%s=%" PRId64 "\n",
+        control_key(i),!!(mask&(1u<<i)),control_key(i),generation[i]);
+    fprintf(f,"clean_request=%s\n#lc-rev.clean_request=%" PRId64 "\nother=keep\n",clean,clean_generation);
+    if(*prev)fprintf(f,"%s=%s\n",clean_state_key,prev);
+    assert(!fclose(f));
 }
+static void settings(const char *clean){save_settings(clean);}
+static void save_controls(void){
+    lc_snapshot before;assert(read_snapshot(host,&before));
+    save_settings(clean_labels[before.clean]);
+}
+static int clean_choice(const tg_host *h){lc_snapshot snap;assert(read_snapshot(h,&snap));return snap.clean;}
+static int cfg(const char *mod,const char *key,char *out,int n){(void)mod;(void)key;(void)out;(void)n;return -1;}
 static int path_cb(int kind,const char *m,char *out,int cap){(void)m;assert(kind==TG_PATH_KIND_CONFIG);return snprintf(out,cap,"%s",cfgpath);}
-static unsigned int fake_sleep(unsigned int s){now_ms+=1000*s;return 0;}
+static unsigned int fake_sleep(unsigned int s){
+    now_ms+=1000*s;
+    if(wait_stop>=0){running[wait_stop]=0;wait_stop=-1;}
+    if(event_fn&&event_at<=now_ms){void(*fn)(void)=event_fn;event_fn=NULL;fn();}
+    return 0;
+}
 static int fake_clock_gettime(clockid_t c,struct timespec *t){
     assert(c==CLOCK_MONOTONIC);t->tv_sec=now_ms/1000;t->tv_nsec=(now_ms%1000)*1000000;return 0;
 }
@@ -108,31 +128,39 @@ static ssize_t fake_read(int fd,void *b,size_t n){
 }
 static ssize_t fake_write(int fd,const void *b,size_t n){
     if(fd<10000)return write(fd,b,n);
-    if(fd==10002){assert(n==strlen("monitor stop")&&!memcmp(b,"monitor stop",n));icc_calls++;return n;}
+    if(fd==10002){if(fail_trace_left>0){--fail_trace_left;errno=EIO;return -1;}assert(n==strlen("monitor stop")&&!memcmp(b,"monitor stop",n));icc_calls++;return n;}
     assert(fd==10000||fd==10001);assert(n==1&&!memcmp(b,"0",1));kv[fd-10000]=fd==10000?"0\n":"DISABLE\n";kernel_calls++;return n;
 }
 static int fake_close(int fd){return fd>=10000?0:close(fd);}
 static int target_index(const char *v){for(size_t i=0;i<N;i++)if(!strcmp(v,targets[i].service))return i;return -1;}
 int __system_property_set(const char *key,const char *val){
     int i=target_index(val);assert(i>=0);
-    if(!strcmp(key,"ctl.stop")){running[i]=0;stops[i]++;stop_at[i]=now_ms;return 0;}
+    if(!strcmp(key,"ctl.stop")){
+        stops[i]++;stop_at[i]=now_ms;
+        if(i==reject_stop)return -1;
+        if(fail_stop_left>0){--fail_stop_left;return -1;}
+        if(i==delayed_stop){wait_stop=i;delayed_stop=-1;}else running[i]=0;
+        return 0;
+    }
     assert(!strcmp(key,"ctl.start"));starts[i]++;start_at[i]=now_ms;
     if(i==reject_start)return -1;
+    if(fail_start_left>0){--fail_start_left;return -1;}
     running[i]=1;return 0;
 }
 int __system_property_get(const char *key,char *out){
     if(!strcmp(key,"ro.product.device"))return sprintf(out,"%s",device_ok?"e3t_zv902":"other");
     assert(!strncmp(key,"init.svc.",9));int i=target_index(key+9);assert(i>=0);return sprintf(out,"%s",running[i]?"running":"stopped");
 }
-static void apply_now(void){apply_controls(host,mask,ALL_CONTROLS);}
-static void flip_back(void){mask=0;tg_mod_changed(TG_CHANGED_CONFIG);}
-static void add_second(void){mask|=2;tg_mod_changed(TG_CHANGED_CONFIG);}
-static void flip_on_again(void){mask=1;tg_mod_changed(TG_CHANGED_CONFIG);}
-static void bounce_off_then_on(void){mask=0;tg_mod_changed(TG_CHANGED_CONFIG);event_in(500,flip_on_again);}
+static void apply_now(void){for(size_t i=0;i<CONTROL_COUNT;++i)apply_control(host,i,!!(mask&(1u<<i)),NULL);}
+static void controls_changed(void){save_controls();tg_mod_changed(TG_CHANGED_CONFIG);}
+static void flip_back(void){mask=0;controls_changed();}
+static void add_second(void){mask|=2;controls_changed();}
+static void flip_on_again(void){mask=1;controls_changed();}
+static void bounce_off_then_on(void){mask=0;controls_changed();event_in(500,flip_on_again);}
 static void change_to_off(void){settings("Off");tg_mod_changed(TG_CHANGED_CONFIG);}
 static void logger(char level,const char *component,const char *fmt,...){(void)level;(void)component;(void)fmt;}
 int main(void){
-    char dir[]="/tmp/lc051-fixture-XXXXXX";assert(mkdtemp(dir));assert(!chdir(dir));snprintf(cfgpath,sizeof cfgpath,"%s/settings",dir);
+    char dir[]="/tmp/lc060-fixture-XXXXXX";assert(mkdtemp(dir));assert(!chdir(dir));snprintf(cfgpath,sizeof cfgpath,"%s/settings",dir);
     tg_host h={.mod_id="msx_logcontrol",.cfg_get=cfg,.path=path_cb,.log=logger};host=&h;
     settings("Off");
     for(size_t i=0;i<N;i++)running[i]=1;
@@ -155,21 +183,39 @@ int main(void){
     puts("PASS 17 independent controls, stop ownership, no starting externally stopped services, recovery retry, device guard, exact ICC command.");
     marker=0;assert(!tg_mod_init(host));assert(control_created==1);pump_controls();
     assert(now_ms==BOOT_SETTLE_MS);
-    int prior=stops[0];mask=1;tg_mod_changed(TG_CHANGED_CONFIG);
+    int prior=stops[0];mask=1;controls_changed();
     event_in(500,flip_back);pump_controls();assert(running[0]&&stops[0]==prior&&!ctrl_pending);
     int64_t chosen=now_ms;
-    mask=1;tg_mod_changed(TG_CHANGED_CONFIG);
+    mask=1;controls_changed();
     event_in(500,bounce_off_then_on);pump_controls();
     assert(event_fn&&running[0]);now_ms=event_at;void(*fn)(void)=event_fn;event_fn=NULL;fn();pump_controls();
     assert(!running[0]&&stops[0]==prior+1&&stop_at[0]==chosen+4000);
-    mask=0;tg_mod_changed(TG_CHANGED_CONFIG);pump_controls();
+    mask=0;controls_changed();pump_controls();
     chosen=now_ms;
-    mask=1;tg_mod_changed(TG_CHANGED_CONFIG);
+    mask=1;controls_changed();
     event_in(1000,add_second);pump_controls();
     assert(!running[0]&&!running[1]&&stop_at[0]==chosen+3000&&stop_at[1]==chosen+4000);
-    chosen=now_ms;mask=0;tg_mod_changed(TG_CHANGED_CONFIG);pump_controls();
+    chosen=now_ms;mask=0;controls_changed();pump_controls();
     assert(running[0]&&running[1]&&start_at[0]==chosen+3000&&start_at[1]==chosen+3000);
     puts("PASS independent 3-second stability windows, cancellation on return to applied state, exact stop/start delay.");
+    /* Rejected starts/stops and trace writes must retry, then stop after a bound.
+     * Failed operations are not reported as applied. */
+    mask=1;fail_stop_left=1;prior=stops[0];controls_changed();pump_controls();
+    assert(stops[0]==prior+2&&!running[0]&&(ctrl_known&ctrl_applied&1));
+    mask=0;fail_start_left=1;prior=starts[0];controls_changed();pump_controls();
+    assert(starts[0]==prior+2&&running[0]&&(ctrl_known&1)&&!(ctrl_applied&1));
+    reject_stop=0;mask=1;prior=stops[0];controls_changed();pump_controls();
+    assert(stops[0]==prior+MAX_ATTEMPTS&&running[0]&&!(ctrl_known&1)&&!ctrl_pending);
+    reject_stop=-1;mask=0;controls_changed();pump_controls();
+    mask=1u<<(N+2);fail_trace_left=1;prior=icc_calls;controls_changed();pump_controls();
+    assert(icc_calls==prior+1&&!ctrl_pending&&(ctrl_known&ctrl_applied&mask));
+    mask=0;controls_changed();pump_controls();
+    /* A second service is cancelled while the first waits for init. */
+    mask=3;controls_changed();prior=stops[1];delayed_stop=0;
+    event_in(3500,flip_on_again);pump_controls();
+    assert(!running[0]&&running[1]&&stops[1]==prior);
+    mask=0;controls_changed();pump_controls();
+    puts("PASS verified outcomes, bounded retry, superseded service stop, kernel retry.");
     settings("Now");tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_created==1);
     event_in(1000,change_to_off);pump_clean();assert(clean_choice(host)==CLEAN_OFF&&!clean_pending);
     settings("Now");tg_mod_changed(TG_CHANGED_CONFIG);chosen=now_ms;pump_clean();
@@ -183,6 +229,35 @@ int main(void){
     assert(clean_choice(host)==CLEAN_OFF&&!clean_pending);
     settings("After Next Start");tg_mod_changed(TG_CHANGED_CONFIG);marker=0;
     assert(!tg_mod_init(host));pump_controls();assert(clean_created==6);pump_clean();assert(clean_choice(host)==CLEAN_OFF);
+    /* Hidden Off -> Now between loader callbacks must get a fresh deadline. */
+    settings("Now");tg_mod_changed(TG_CHANGED_CONFIG);chosen=now_ms;
+    now_ms+=2500;settings("Off");settings("Now"); /* no callback */
+    pump_clean();assert(now_ms>=chosen+5500&&clean_choice(host)==CLEAN_OFF);
+    /* Hidden switch edits also cannot reuse old deadline. */
+    mask=1;controls_changed();chosen=now_ms;
+    now_ms+=2500;mask=0;save_controls();mask=1;save_controls(); /* no callback */
+    pump_controls();assert(!running[0]&&stop_at[0]>=chosen+5500);
+    mask=0;controls_changed();pump_controls();
+    /* A stale revision must not consume a later request. Durable one-shot result. */
+    settings("Now");lc_snapshot snap;assert(read_snapshot(host,&snap));uint64_t stale=snap.clean_rev;
+    settings("Off");settings("Now");
+    assert(!record_cleanup(host,CLEAN_NOW,stale,1,NULL,"prepared"));
+    assert(read_snapshot(host,&snap)&&snap.clean==CLEAN_NOW);
+    assert(record_cleanup(host,CLEAN_NOW,snap.clean_rev,1,NULL,"prepared"));
+    assert(read_snapshot(host,&snap)&&snap.clean==CLEAN_OFF&&!strcmp(snap.result,"prepared"));
+    marker=0;assert(!tg_mod_init(host));pump_controls();
+    assert(read_snapshot(host,&snap)&&!strcmp(snap.result,"interrupted-before-delete"));
+    assert(record_cleanup(host,-1,0,0,"interrupted-before-delete","deleting"));
+    marker=0;assert(!tg_mod_init(host));pump_controls();
+    assert(read_snapshot(host,&snap)&&!strcmp(snap.result,"interrupted-deleting"));
+    assert(record_cleanup(host,-1,0,0,"interrupted-deleting","indexes"));
+    marker=0;assert(!tg_mod_init(host));pump_controls();
+    assert(read_snapshot(host,&snap)&&!strcmp(snap.result,"interrupted-indexes"));
+    /* Cleanup's failed restore is retried by the regular worker, only if owned. */
+    int bb=target_index(LC_BB);assert(bb>=0);running[bb]=0;assert(mark_owner(LC_BB));
+    prior=starts[bb];retry_cleanup_restore(host);pump_controls();
+    assert(running[bb]&&starts[bb]==prior+1&&!owned(LC_BB));
+    puts("PASS unseen edits, request revision guard, durable interruption state, cleanup restore retry.");
     lc_file config;assert(lc_read(cfgpath,&config)&&strstr(config.p,"other=keep"));lc_free(&config);
     puts("PASS cleanup debounce, cancellation, pending Now replacement, repeated Now, next start consumption.");
     unlink(cfgpath);unlink(".lock");assert(!chdir("/"));assert(!rmdir(dir));

@@ -12,3 +12,7 @@ for test in mod_test cleanup_test; do
 done
 "$tmp/mod_test"
 "$tmp/cleanup_test" "$testdir/synthetic-log-list.json"
+
+"$cc" "${flags[@]}" -DTG_HOST -Wno-format-truncation -I"$root/device/sdk" -I"$root/device/runtime/common" \
+    "$testdir/config_revision_test.c" "$root/device/runtime/common/tgc.c" -o "$tmp/config_revision_test"
+"$tmp/config_revision_test" "$tmp/config-root"

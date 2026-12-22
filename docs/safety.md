@@ -358,6 +358,9 @@ MiB eMMC block writes in 120 s. With all 17 components suppressed: 265.0 MiB RAM
 used, 7.61% CPU, zero recorded block writes during the 120 s interval. These are
 short samples, not proof of flash endurance, temperature improvement or zero
 writes in normal use. Active PC Display, all stock functions and Windows
-Assistant compatibility are not established. The proposed 0.5.1 revision removes
-the custom USB switch and adds per-setting three-second debounce; it has native
-host mock tests but has not yet been built or tested on goggles with current main.
+Assistant compatibility are not established. The proposed 0.6.0 revision leaves
+USB untouched, tracks per-setting changes in one atomic configuration save,
+verifies operations and bounds retries, and records the cleanup phase before
+destructive actions. Cleanup interruption is reported, not automatically
+replayed or rolled back. It has native host tests, including the shared settings
+writer, but has not yet been built or tested on goggles with current main.

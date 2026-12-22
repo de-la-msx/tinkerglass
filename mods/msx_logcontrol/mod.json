@@ -6,9 +6,9 @@
   "sdk": "^1.0.0",
   "id": "msx_logcontrol",
   "name": "LogControl",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "summary": "Independent logging and system service controls for PC Display.",
-  "description": "ON disables the selected service; OFF releases suppression. All controls default OFF. Red services are experimental and may affect display, radio, or device management. KTOP, DDR Trace and ICC Monitor need a power cycle to restore DJI defaults. Each switch applies only after its value is unchanged for three seconds. Clean All Logs removes old Blackbox sessions only; shared system/camera logs and the current session are retained.",
+  "description": "ON disables the selected service; OFF releases suppression. All controls default OFF. Red services are experimental and may affect display, radio, or device management. KTOP, DDR Trace and ICC Monitor need a power cycle to restore DJI defaults. Each switch applies only after its value is unchanged for three seconds. Failed operations are retried up to three attempts; check Logs for failures. Clean All Logs removes old Blackbox sessions only; shared system/camera logs and the current session are retained.",
   "license": "AGPL-3.0-or-later",
   "maturity": "alpha",
   "default": false,
@@ -150,7 +150,7 @@
         "After Each Start"
       ],
       "live": true,
-      "help": "Now: after 3 seconds unchanged; After Next Start: once at next boot; After Each Start: every boot. Old Blackbox sessions only; current session and shared system/camera logs retained. No PC backup. One-shot request consumed before execution; check Logs for result."
+      "help": "Now: after 3 seconds unchanged; After Next Start: once at next boot; After Each Start: every boot. Old Blackbox sessions only; current session and shared system/camera logs retained. No PC backup. One-shot request consumed with a durable phase record; check Logs for the result."
     }
   }
 }
