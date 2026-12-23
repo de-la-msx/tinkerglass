@@ -7,10 +7,11 @@ tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 cc="${CC:-cc}"
 flags=(-std=gnu11 -Wall -Wextra -Werror -pthread)
-for test in mod_test cleanup_test; do
-    "$cc" "${flags[@]}" -I"$root/device/sdk" -I"$testdir/include" "$testdir/$test.c" -o "$tmp/$test"
+for test in mod_test cleanup_test emmc_health_test; do
+    "$cc" "${flags[@]}" -I"$root/device/sdk" -I"$testdir/../gen" -I"$testdir/include" "$testdir/$test.c" -o "$tmp/$test"
 done
 "$tmp/mod_test"
+"$tmp/emmc_health_test" "$tmp"
 "$tmp/cleanup_test" "$testdir/synthetic-log-list.json"
 
 # GCC's truncation diagnostic is not supported by every Clang version.

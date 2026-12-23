@@ -1,4 +1,4 @@
-# LogControl 0.6.2 (bench-use alpha, review revision)
+# LogControl 0.6.3 (bench-use alpha, review revision)
 
 DJI Goggles 3, firmware 01.00.1600 only. AGPL-3.0-or-later.
 The local 0.5.0 build was tested on TinkerGlass 0.4.0; this review revision is
@@ -29,6 +29,19 @@ evaluation: check actual behavior, not just service status. Do not rely on the
 mod for a flight-capable configuration. No change to the stock system partition,
 watchdog, TEE, mounts or USB. All controls default OFF.
 
+## eMMC health
+
+The read-only status card at the top of the goggles' LogControl page reports
+the estimated remaining health, using the worse of the two JEDEC wear bins,
+and the pre-EOL status. The display is rounded to the upper end of each
+remaining-health interval: 0–10% wear = 100% health, 10–20% wear = 90% health,
+and so on; exhausted lifetime = 0%. This is not a precise remaining lifetime.
+Missing or unsupported values are shown as unknown.
+The readings come from the kernel sysfs attributes once at mod start; no MMC
+commands, polling thread, or additional settings. The existing TinkerGlass
+status protocol writes one small run-directory snapshot per UI start. The status
+is also visible on the goggles' Home page. No web-panel health display is added.
+
 ## Idle hardware measurements (local 0.5.0)
 
 Two short bench samples on firmware 01.00.1600. TinkerGlass remained installed
@@ -46,7 +59,7 @@ active for the stock-state sample. The optimized sample suppressed all 17.
 The initial Blackbox filesystem was 95% full. Reducing redundant writes may
 reduce storage wear, but these samples do not demonstrate eMMC lifetime,
 temperature improvement, zero writes in other conditions, or functional
-compatibility with active PC Display. The new USB-free 0.6.2 revision has not
+compatibility with active PC Display. The new USB-free 0.6.3 revision has not
 yet been tested on hardware.
 
 ## Cleanup
@@ -54,11 +67,17 @@ yet been tested on hardware.
 Off, Now, After Next Start, After Each Start. Now executes only after the
 selection remains unchanged for three seconds; switching away before the
 deadline cancels it. Scheduled cleanup waits at least 18 seconds on the next
-boot. A durable waiting record binds the scheduled request to the kernel boot
-ID and its settings revision before the wait begins. A UI restart can resume
-that same request after a fresh 18-second wait. If a claimed one-shot misses
-its intended boot, it is cancelled rather than executed on a later boot;
-check Logs. Scheduling requires a readable boot ID and configuration.
+boot. Saving After Next Start atomically binds its revision to the current
+kernel boot ID and DJI decimal boot counter. Only a different boot ID and
+exactly the next counter value authorize it; absence, reset or skipped counter
+values fail closed. Old unbound one-shots are cancelled; select them again.
+A durable waiting record binds the scheduled request to the authorized boot
+and revision before the wait begins. A UI restart can resume that same request
+after a fresh 18-second wait. A missed one-shot, even if its first config read
+or waiting claim failed, is cancelled rather than run on a later boot.
+A lost Now request is cancelled on UI restart or recovery from a failed
+preflight, never automatically replayed. A failed initial config read may
+require reselecting Now. Check Logs if configuration is unavailable.
 One-shot requests are consumed together with a durable phase record under
 the shared configuration lock before execution. The same record advances from
 prepared to deleting to indexes to complete (or a failed stage). On restart a
@@ -77,9 +96,11 @@ control changes use the regular debounce worker. An outstanding
 restoration marker survives a UI restart. Cleanup restoration failure also
 queues a bounded retry for an owned Blackbox service when suppression is OFF.
 Temporary configuration-read errors retain a recovery obligation, with up to
-three read attempts spaced three seconds apart. No service is started using
-unreadable or stale settings. If reads remain unavailable, recovery stops
-retrying; toggle or reload after restoring access. An interrupted cleanup can leave
+three read attempts spaced three seconds apart. A pending owned Blackbox
+restoration continues read-only checks once per minute after those attempts,
+until a fresh configuration verifies the desired state. No service is started
+using unreadable or stale settings. Other control read failures remain bounded.
+Directory deletion is descriptor-relative and refuses symbolic links. An interrupted cleanup can leave
 stale index entries. This proposal explicitly requires maintainer review of
 the stock-data modification exception to the existing safety invariant.
 
@@ -96,8 +117,9 @@ Native Linux tests exercise independent stops/restores and exact ICC command,
 configuration locks, failed-operation retries and their limit, changes hidden
 between loader polls, per-key revision isolation in the real settings writer,
 independent stability windows, cancellation, durable interrupted cleanup
-phases, same-boot schedule recovery, missed-boot cancellation, configuration-read
-recovery and cleanup restoration retry, busy files inside obsolete session trees
+phases, same-boot schedule recovery, missed-boot cancellation before and after
+a waiting claim, lost Now cancellation, configuration-read recovery and slow
+cleanup restoration retry, symbolic links and busy files inside obsolete session trees
 and old-session index filtering. The open-file snapshot is best-effort, not a
 lock on third-party writers. The cleanup exception still requires approval. The patched native/web UI and
 the current upstream Android build still require build and hardware validation.

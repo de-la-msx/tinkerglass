@@ -65,7 +65,7 @@ static int clean_created,control_created;
 static void *(*clean_fn)(void*), *(*ctrl_fn)(void*);
 static void *clean_arg,*ctrl_arg;
 static void restart_ui(void){
-    clean_pending=clean_queued=0;clean_fn=NULL;
+    clean_pending=clean_queued=clean_cancel_pending=clean_initial_unreadable=0;clean_fn=NULL;
     ctrl_pending=ctrl_running=ctrl_restore_pending=0;ctrl_fn=NULL;
     last_clean=CLEAN_OFF;last_clean_rev=0;
 }
@@ -79,16 +79,21 @@ static int fake_detach(pthread_t t){(void)t;return 0;}
 static void pump_clean(void){assert(clean_fn);void *(*fn)(void*)=clean_fn;clean_fn=NULL;fn(clean_arg);}
 static void pump_controls(void){assert(ctrl_fn);void *(*fn)(void*)=ctrl_fn;ctrl_fn=NULL;fn(ctrl_arg);}
 static void save_settings(const char *clean) {
-    char prev[32]="",schedule[80]="";lc_snapshot before;
+    char prev[32]="",schedule[80]="",origin[96]="";lc_snapshot before;
     if(read_snapshot(host,&before)){
         snprintf(prev,sizeof prev,"%s",before.result);
         snprintf(schedule,sizeof schedule,"%s",before.schedule);
+        snprintf(origin,sizeof origin,"%s",before.origin);
         snprintf(saved_clean,sizeof saved_clean,"%s",clean_labels[before.clean]);
         clean_generation=before.clean_rev;
     }
     for(size_t i=0;i<CONTROL_COUNT;++i)if((saved_mask^mask)&(1u<<i))++generation[i];
     saved_mask=mask;
-    if(strcmp(saved_clean,clean))++clean_generation;
+    if(strcmp(saved_clean,clean)){
+        ++clean_generation;origin[0]=0;
+        if(!strcmp(clean,"After Next Start"))
+            snprintf(origin,sizeof origin,"00000000-0000-0000-0000-%012d:%d:%" PRId64,boot_generation,boot_generation,clean_generation);
+    }
     snprintf(saved_clean,sizeof saved_clean,"%s",clean);
     FILE *f=fopen(cfgpath,"w");assert(f);
     for(size_t i=0;i<CONTROL_COUNT;++i)fprintf(f,"%s=%d\n#lc-rev.%s=%" PRId64 "\n",
@@ -96,6 +101,7 @@ static void save_settings(const char *clean) {
     fprintf(f,"clean_request=%s\n#lc-rev.clean_request=%" PRId64 "\nother=keep\n",clean,clean_generation);
     if(*prev)fprintf(f,"%s=%s\n",clean_state_key,prev);
     if(*schedule)fprintf(f,"%s=%s\n",clean_schedule_key,schedule);
+    if(*origin)fprintf(f,"#lc-clean-origin=%s\n",origin);
     assert(!fclose(f));
 }
 static void settings(const char *clean){save_settings(clean);}
@@ -105,7 +111,7 @@ static void save_controls(void){
 }
 static int clean_choice(const tg_host *h){lc_snapshot snap;assert(read_snapshot(h,&snap));return snap.clean;}
 static int cfg(const char *mod,const char *key,char *out,int n){(void)mod;(void)key;(void)out;(void)n;return -1;}
-static int path_cb(int kind,const char *m,char *out,int cap){(void)m;assert(kind==TG_PATH_KIND_CONFIG);return config_unavailable?-1:snprintf(out,cap,"%s",cfgpath);}
+static int path_cb(int kind,const char *m,char *out,int cap){(void)m;if(kind==TG_PATH_KIND_RUN)return -1;assert(kind==TG_PATH_KIND_CONFIG);return config_unavailable?-1:snprintf(out,cap,"%s",cfgpath);}
 static unsigned int fake_sleep(unsigned int s){
     now_ms+=1000*s;
     if(wait_stop>=0){running[wait_stop]=0;wait_stop=-1;}
@@ -126,6 +132,7 @@ static int fake_nanosleep(const struct timespec *t,struct timespec *remaining){
     return 0;
 }
 static int fake_open(const char *p,int flags,...){
+    if(!strcmp(p,TG_PATH_BLACKBOX_BOOT_INDEX))return 10004;
     if(!strcmp(p,LC_BOOT_ID)){if(boot_id_unavailable){errno=EACCES;return -1;}return 10003;}
     for(int i=0;i<2;i++)if(!strcmp(p,kernel_targets[i].path))return 10000+i;
     if(!strcmp(p,"/proc/driver/icc"))return 10002;
@@ -134,6 +141,7 @@ static int fake_open(const char *p,int flags,...){
 }
 static ssize_t fake_read(int fd,void *b,size_t n){
     if(fd<10000)return read(fd,b,n);
+    if(fd==10004){char counter[32];int l=snprintf(counter,sizeof counter,"%d\n",boot_generation);assert(l>0&&(size_t)l<=n);memcpy(b,counter,(size_t)l);return l;}
     if(fd==10003){char id[64];int l=snprintf(id,sizeof id,"00000000-0000-0000-0000-%012d\n",boot_generation);assert(l>0&&(size_t)l<=n);memcpy(b,id,(size_t)l);return l;}
     const char *v=kv[fd-10000];
     size_t l=strlen(v);assert(l<=n);memcpy(b,v,l);return l;
@@ -306,10 +314,11 @@ int main(void){
     mask=0;controls_changed();pump_controls();
     assert(running[bb]&&starts[bb]==prior+1&&!owned(LC_BB));
     running[bb]=0;assert(mark_owner(LC_BB));prior=starts[bb];
-    config_unavailable=1;chosen=now_ms;retry_cleanup_restore(host);pump_controls();
-    assert(now_ms==chosen+MAX_ATTEMPTS*RETRY_MS&&!running[bb]&&starts[bb]==prior&&owned(LC_BB)&&!ctrl_running);
-    config_unavailable=0;queue_controls(host,0);pump_controls();
-    assert(running[bb]&&starts[bb]==prior+1&&!owned(LC_BB));
+    config_unavailable=1;chosen=now_ms;retry_cleanup_restore(host);
+    event_in(MAX_ATTEMPTS*RETRY_MS+RESTORE_READ_RETRY_MS-500,config_recovers);
+    pump_controls();
+    assert(start_at[bb]>=chosen+MAX_ATTEMPTS*RETRY_MS+RESTORE_READ_RETRY_MS&&
+           running[bb]&&starts[bb]==prior+1&&!owned(LC_BB));
     puts("PASS bounded config-read recovery, live suppression check, no start during unreadable config.");
     /* Reconstruct only the claimed scheduled request within the same boot.
      * A later boot must cancel a missed one-shot, not delete newer sessions. */
@@ -338,7 +347,34 @@ int main(void){
     boot_id_unavailable=1;assert(!tg_mod_init(host));pump_controls();
     assert(clean_created==count&&read_snapshot(host,&snap)&&snap.clean==CLEAN_OFF&&!strcmp(snap.result,"cancelled-no-boot-id"));
     boot_id_unavailable=0;restart_ui();assert(!tg_mod_init(host));pump_controls();assert(clean_created==count);
-    puts("PASS scheduled cleanup resumes on same-boot UI restart, cancels missed one-shot, preserves new revisions and once-per-boot execution.");
+    /* A boot entirely missed by the loader must never execute a one-shot. */
+    settings("After Next Start");tg_mod_changed(TG_CHANGED_CONFIG);new_boot();restart_ui();config_unavailable=1;
+    count=clean_created;assert(!tg_mod_init(host)&&clean_created==count);
+    config_unavailable=0;new_boot();restart_ui();assert(!tg_mod_init(host));pump_controls();
+    assert(clean_created==count&&read_snapshot(host,&snap)&&snap.clean==CLEAN_OFF&&!strcmp(snap.result,"cancelled-missed-boot"));
+    /* The intended boot reads the request but cannot persist the waiting claim. */
+    settings("After Next Start");tg_mod_changed(TG_CHANGED_CONFIG);new_boot();restart_ui();
+    assert(!unlink(".lock")&&!mkdir(".lock",0700));
+    count=clean_created;assert(!tg_mod_init(host)&&clean_created==count);
+    /* Remove the forced lock failure before pumping the control worker. */
+    assert(!rmdir(".lock"));pump_controls();
+    new_boot();restart_ui();assert(!tg_mod_init(host));pump_controls();
+    assert(clean_created==count&&read_snapshot(host,&snap)&&snap.clean==CLEAN_OFF&&!strcmp(snap.result,"cancelled-missed-boot"));
+    /* Selecting during a boot whose initial read failed still waits for the next boot. */
+    new_boot();restart_ui();config_unavailable=1;assert(!tg_mod_init(host));config_unavailable=0;
+    settings("After Next Start");tg_mod_changed(TG_CHANGED_CONFIG);restart_ui();
+    assert(!tg_mod_init(host));pump_controls();assert(clean_created==count&&clean_choice(host)==CLEAN_NEXT);
+    new_boot();restart_ui();assert(!tg_mod_init(host));pump_controls();assert(clean_fn);pump_clean();
+    assert(clean_choice(host)==CLEAN_OFF);
+    /* A Now abandoned during the debounce is cancelled, not replayed. */
+    settings("Now");tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_fn);
+    restart_ui();count=clean_created;assert(!tg_mod_init(host));pump_controls();
+    assert(clean_created==count&&read_snapshot(host,&snap)&&snap.clean==CLEAN_OFF&&!strcmp(snap.result,"cancelled-on-restart"));
+    settings("Now");tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_fn);
+    config_unavailable=1;event_in(STABLE_MS+500,config_recovers);pump_clean();
+    assert(read_snapshot(host,&snap)&&snap.clean==CLEAN_OFF&&!strcmp(snap.result,"cancelled-preflight"));
+    puts("PASS abandoned Now cancels after read recovery; no destructive replay.");
+    puts("PASS scheduled cleanup resumes on same-boot UI restart, cancels missed one-shot (including failed initial read), preserves new revisions and once-per-boot execution.");
     puts("PASS cleanup preserves requested Blackbox suppression after unverified stops and hidden edits; OFF remains debounced.");
     puts("PASS unseen edits, request revision guard, durable interruption state, cleanup restore retry.");
     lc_file config;assert(lc_read(cfgpath,&config)&&strstr(config.p,"other=keep"));lc_free(&config);

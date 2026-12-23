@@ -32,9 +32,15 @@ int main(int argc,char **argv){
     write_file(openfile,"busy");write_file(closed,"closed");write_file(index,"1");struct stat st;assert(!stat(dir,&st));
     char *open[]={openfile};lc_fds fds={.v=open,.n=1};
     assert(open_tree(&fds,old,1)&&open_tree(&fds,openfile,0));
-    assert(!clean_tree(old,st.st_dev,&fds,0));assert(!access(old,F_OK));
-    assert(clean_tree(empty,st.st_dev,&fds,0));assert(access(empty,F_OK)<0);
+    int parent=openat(AT_FDCWD,dir,O_RDONLY|O_DIRECTORY|O_CLOEXEC);assert(parent>=0);
+    assert(!clean_tree(parent,"old",old,st.st_dev,&fds,0));assert(!access(old,F_OK));
+    assert(clean_tree(parent,"empty",empty,st.st_dev,&fds,0));assert(access(empty,F_OK)<0);
     assert(!access(openfile,F_OK)&&!access(closed,F_OK)&&!access(index,F_OK));
+    char linkpath[PATH_MAX];snprintf(linkpath,sizeof linkpath,"%s/linked",dir);
+    assert(!symlink(old,linkpath));
+    assert(!clean_tree(parent,"linked",linkpath,st.st_dev,&fds,0));
+    assert(!access(openfile,F_OK)&&!unlink(linkpath));
+    assert(!close(parent));
     unlink(openfile);assert(!rmdir(old));unlink(closed);unlink(index);
     char lock[PATH_MAX];snprintf(lock,sizeof lock,"%s/.lock",dir);unlink(lock);rmdir(dir);
     puts("PASS: synthetic log_list, stale IDs, preserved current/shared logs, retained-reference guard, config reset, open-file and index preservation.");

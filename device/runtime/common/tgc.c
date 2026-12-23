@@ -1,6 +1,7 @@
 /* tgc — shared helpers. SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "tgc.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -256,6 +257,29 @@ static void boot_id(char *out, size_t n) {
     if (t) { snprintf(out, n, "%s\n", t); return; }
 #endif
     if (tgc_read("/proc/sys/kernel/random/boot_id", out, n) < 0) out[0] = 0;
+}
+
+/* Read-only boot identity for a one-shot cleanup. The stock decimal counter
+ * distinguishes the immediately following boot from a later boot even when
+ * the loader never read the configuration during the intended boot. */
+static int cleanup_origin(char out[96], uint64_t revision) {
+    char id[64], path[TGC_PATH_MAX], counter[32], *end;
+    boot_id(id, sizeof id);
+    size_t n = strcspn(id, "\r\n");
+    if (n != 36 || (id[n] && strcmp(id+n,"\n") && strcmp(id+n,"\r\n"))) return 0;
+    id[n] = 0;
+    for (size_t i=0;i<36;++i)
+        if ((i==8||i==13||i==18||i==23)?id[i]!='-':!isxdigit((unsigned char)id[i])) return 0;
+    tgc_path(path, sizeof path, TG_PATH_BLACKBOX_BOOT_INDEX);
+    long got=tgc_read(path,counter,sizeof counter);
+    if(got<=0||got>=(long)sizeof counter-1||strlen(counter)!=(size_t)got||
+       counter[0]<'0'||counter[0]>'9')return 0;
+    errno=0;uintmax_t value=strtoumax(counter,&end,10);
+    if(errno||!value||value>=UINT32_MAX)return 0;
+    while(isspace((unsigned char)*end))++end;
+    if(*end)return 0;
+    n=(size_t)snprintf(out,96,"%s:%" PRIuMAX ":%" PRIu64,id,value,revision);
+    return n<96;
 }
 
 int tgc_tmp_dir(char *out, size_t n) {
@@ -759,7 +783,8 @@ int tgc_cfg_set(const char *mod, int count, const char *const *keys, const char 
      * atomic configuration replacement, never a separate flash write. */
     char revkey[MAXK][96];
     uint64_t revision[MAXK] = {0};
-    int changed[MAXK] = {0};
+    int changed[MAXK] = {0}, clean_changed = 0;
+    char origin[96] = "";
     if (track) for (int i = 0; i < count; ++i) {
         char normalized[TGC_CFG_VALUE], rev[32], *end;
         int n = snprintf(revkey[i], sizeof revkey[i], "#lc-rev.%s", keys[i]);
@@ -776,6 +801,13 @@ int tgc_cfg_set(const char *mod, int count, const char *const *keys, const char 
                 close(lfd); errno = EINVAL; return -1;
             }
             revision[i] = (uint64_t)value;
+        }
+        if (changed[i] && !strcmp(keys[i],"clean_request")) {
+            clean_changed=1;
+            if (!strcmp(val[i],"After Next Start") && !cleanup_origin(origin,revision[i]+1)) {
+                if (bad) snprintf(bad,badn,"%s",keys[i]);
+                close(lfd); errno=EAGAIN; return -1;
+            }
         }
     }
     for (int i = 0; i < count && reload; i++) {
@@ -810,6 +842,7 @@ int tgc_cfg_set(const char *mod, int count, const char *const *keys, const char 
             size_t kl = strlen(revkey[i]);
             if (changed[i] && !strncmp(line, revkey[i], kl) && line[kl] == '=') oldrev = 1;
         }
+        if (clean_changed && !strncmp(line,"#lc-clean-origin=",17)) oldrev=1;
         if (oldrev) { /* replaced below */ }
         else if (mine < 0) { if (*line) len += (size_t)snprintf(out + len, sizeof out - len, "%s\n", line); }
         else if (!done[mine]++) len += (size_t)snprintf(out + len, sizeof out - len, "%s=%s\n", keys[mine], val[mine]);
@@ -819,6 +852,8 @@ int tgc_cfg_set(const char *mod, int count, const char *const *keys, const char 
         if (!done[i]) len += (size_t)snprintf(out + len, sizeof out - len, "%s=%s\n", keys[i], val[i]);
     if (track) for (int i = 0; i < count && len < sizeof out; ++i)
         if (changed[i]) len += (size_t)snprintf(out + len, sizeof out - len, "%s=%" PRIu64 "\n", revkey[i], revision[i]+1);
+    if (*origin && len < sizeof out)
+        len += (size_t)snprintf(out+len,sizeof out-len,"#lc-clean-origin=%s\n",origin);
     if (len >= sizeof out || (track && len >= sizeof out - 1)) { errno = EFBIG; rc = -1; }
     else rc = tgc_write_atomic(p, out, len, 0644);
     if (lfd >= 0) close(lfd);

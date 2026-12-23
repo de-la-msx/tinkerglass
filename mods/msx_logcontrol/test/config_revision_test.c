@@ -51,6 +51,22 @@ int main(int argc,char **argv){
     check("msx_logcontrol","#lc-clean-state","waiting");
     check("msx_logcontrol","#lc-clean-schedule","00000000-0000-0000-0000-000000000001:2:3");
     check("msx_logcontrol","#lc-rev.disable_log_kernel","2");
+    /* Origin and revision must share the same atomic config replacement. */
+    char bootpath[TGC_PATH_MAX];
+    tgc_path(bootpath,sizeof bootpath,"/blackbox/info");assert(!tgc_mkdirs(bootpath,0755));
+    tgc_join(bootpath,sizeof bootpath,"/blackbox/info","boot_index");
+    assert(!setenv("TG_TEST_BOOT_ID","00000000-0000-0000-0000-000000000001",1));
+    const char *ck="clean_request",*cv="After Next Start";
+    assert(tgc_cfg_set("msx_logcontrol",1,&ck,&cv,NULL,NULL,0)<0);
+    check("msx_logcontrol","clean_request","Now");
+    assert(!tgc_write_str(bootpath,"127\n"));
+    set("msx_logcontrol",ck,cv);
+    check("msx_logcontrol","#lc-clean-origin","00000000-0000-0000-0000-000000000001:127:4");
+    set("msx_logcontrol",ck,cv);
+    check("msx_logcontrol","#lc-clean-origin","00000000-0000-0000-0000-000000000001:127:4");
+    set("msx_logcontrol",ck,"Off");
+    tgc_join(path,sizeof path,TG_PATH_CONFIG,"msx_logcontrol.conf");
+    assert(tgc_read(path,text,sizeof text)>0&&!strstr(text,"#lc-clean-origin="));
     set("example","on","1");
     tgc_join(path,sizeof path,TG_PATH_CONFIG,"example.conf");
     assert(tgc_read(path,text,sizeof text)>0&&!strstr(text,"#lc-rev."));

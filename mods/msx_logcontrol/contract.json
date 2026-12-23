@@ -1,0 +1,7 @@
+{
+  "lc_emmc": {
+    "life_path": "/sys/block/mmcblk0/device/life_time",
+    "eol_path": "/sys/block/mmcblk0/device/pre_eol_info",
+    "status_file": "emmc-health"
+  }
+}

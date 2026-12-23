@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "tg.h"
 #include "tg_contract.h"
+#include "emmc_health.h"
 #include <sys/file.h>
 #include <pthread.h>
 #include <time.h>
@@ -128,6 +129,7 @@ static int lc_replace(const char *path,const lc_file *original,const char *p,siz
 #define BOOT_SETTLE_MS 8000
 #define MAX_ATTEMPTS 3
 #define RETRY_MS 3000
+#define RESTORE_READ_RETRY_MS 60000
 #define CFG_LIMIT 8190
 enum { CLEAN_OFF, CLEAN_NOW, CLEAN_NEXT, CLEAN_EACH };
 static const char *clean_labels[]={"Off","Now","After Next Start","After Each Start"};
@@ -137,7 +139,7 @@ typedef struct {
     unsigned mask;
     uint64_t rev[CONTROL_COUNT],clean_rev;
     int clean;
-    char result[32],schedule[80];
+    char result[32],schedule[80],origin[96];
 } lc_snapshot;
 static const char *control_key(size_t i) {
     if(i<SERVICE_COUNT)return targets[i].setting;
@@ -181,7 +183,8 @@ static int parse_snapshot(const char *text,lc_snapshot *snap) {
     if(r<0||!cfg_revision(text,"clean_request",&snap->clean_rev))return 0;
     if(r)for(int i=0;i<4;i++)if(!strcmp(v,clean_labels[i]))snap->clean=i;
     return cfg_value(text,clean_state_key,snap->result,sizeof snap->result)>=0&&
-        cfg_value(text,clean_schedule_key,snap->schedule,sizeof snap->schedule)>=0;
+        cfg_value(text,clean_schedule_key,snap->schedule,sizeof snap->schedule)>=0&&
+        cfg_value(text,"#lc-clean-origin",snap->origin,sizeof snap->origin)>=0;
 }
 static int config_path(const tg_host *h,char *path) {
     return h->path&&h->path(TG_PATH_KIND_CONFIG,NULL,path,PATH_MAX)>0;
@@ -442,17 +445,31 @@ static int open_tree(const lc_fds *f,const char *path,int tree) {
 }
 /* Only obsolete Blackbox session trees are eligible. No deletion of shared
  * system/camera logs: their writers cannot be excluded by an FD snapshot. */
-static int clean_tree(const char *path,dev_t dev,const lc_fds *fds,int depth) {
+static int same_entry(int parent,const char *name,const struct stat *original) {
     struct stat s;
-    if(depth>20||lstat(path,&s)||s.st_dev!=dev)return 0;
-    if(!S_ISDIR(s.st_mode)) return !open_tree(fds,path,0)&&!unlink(path);
-    DIR *d=opendir(path);if(!d)return 0;struct dirent *e;int ok=1;
+    return !fstatat(parent,name,&s,AT_SYMLINK_NOFOLLOW)&&
+           s.st_dev==original->st_dev&&s.st_ino==original->st_ino&&
+           (s.st_mode&S_IFMT)==(original->st_mode&S_IFMT);
+}
+static int clean_tree(int parent,const char *name,const char *path,dev_t dev,const lc_fds *fds,int depth) {
+    struct stat s, pinned;
+    if(depth>20||fstatat(parent,name,&s,AT_SYMLINK_NOFOLLOW)||s.st_dev!=dev)return 0;
+    if(S_ISREG(s.st_mode))
+        return !open_tree(fds,path,0)&&same_entry(parent,name,&s)&&!unlinkat(parent,name,0);
+    if(!S_ISDIR(s.st_mode))return 0; /* never traverse or delete a symlink */
+    int fd=openat(parent,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0)return 0;
+    if(fstat(fd,&pinned)||pinned.st_dev!=s.st_dev||pinned.st_ino!=s.st_ino){close(fd);return 0;}
+    DIR *d=fdopendir(fd);if(!d){close(fd);return 0;}
+    struct dirent *e;int ok=1;
     while(ok&&(e=lc_next_dir(d,&ok))) {
         if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
         char child[PATH_MAX];int n=snprintf(child,sizeof child,"%s/%s",path,e->d_name);
-        if(n<0||n>=(int)sizeof child||!clean_tree(child,dev,fds,depth+1))ok=0;
+        if(n<0||n>=(int)sizeof child||!same_entry(parent,name,&s)||
+            !clean_tree(dirfd(d),e->d_name,child,dev,fds,depth+1))ok=0;
     }
-    closedir(d);if(ok)ok=!rmdir(path);return ok;
+    closedir(d);
+    return ok&&same_entry(parent,name,&s)&&!unlinkat(parent,name,AT_REMOVEDIR);
 }
 static int latest_flight(void) {
     char v[32];if(read_switch(LC_ROOT "/flight_latest",v,sizeof v)<0||!numeric(v))return 0;
@@ -541,14 +558,18 @@ static int clean_blackbox(const tg_host *h) {
     if(!lc_read(LC_ROOT "/info/boot_list.json",&boot)||!lc_read(LC_ROOT "/info/log_list.json",&logs)||
        !build_indexes(&boot,&logs,plan,&b,&l)) { TG_LOG(h,TG_WARN,"Cleanup refused: unexpected index layout or retained references");goto done; }
     if(!scan_fds(&fds)){TG_LOG(h,TG_WARN,"Cleanup refused: incomplete open-file scan");goto done;}
-    DIR *d=opendir(LC_ROOT);if(!d)goto done;struct dirent *e;
+    int rootfd=open(LC_ROOT,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(rootfd<0)goto done;
+    struct stat pinnedroot;
+    if(fstat(rootfd,&pinnedroot)||pinnedroot.st_ino!=root.st_ino||pinnedroot.st_dev!=root.st_dev){close(rootfd);goto done;}
+    DIR *d=fdopendir(rootfd);if(!d){close(rootfd);goto done;}struct dirent *e;
     /* Preflight every earlier flight before deleting anything. */
     ok=1;
     while((e=lc_next_dir(d,&ok))) {
         int n=flight_name(e->d_name);if(!n||n>=plan->latest)continue;
         snprintf(path,sizeof path,LC_ROOT "/%s",e->d_name);
         struct stat s;
-        if(lstat(path,&s)||!S_ISDIR(s.st_mode)||s.st_dev!=root.st_dev||open_tree(&fds,path,1)){ok=0;break;}
+        if(fstatat(dirfd(d),e->d_name,&s,AT_SYMLINK_NOFOLLOW)||!S_ISDIR(s.st_mode)||s.st_dev!=root.st_dev||open_tree(&fds,path,1)){ok=0;break;}
     }
     if(latest_flight()!=plan->latest||!lc_unchanged(LC_ROOT "/info/boot_list.json",&boot)||
         !lc_unchanged(LC_ROOT "/info/log_list.json",&logs))ok=0;
@@ -561,7 +582,7 @@ static int clean_blackbox(const tg_host *h) {
         snprintf(path,sizeof path,LC_ROOT "/%s",e->d_name);
         __system_property_get("init.svc." LC_BB,state);
         if(strcmp(state,"stopped")||latest_flight()!=plan->latest){ok=0;break;}
-        if(!clean_tree(path,root.st_dev,&fds,0))ok=0;
+        if(!clean_tree(dirfd(d),e->d_name,path,root.st_dev,&fds,0))ok=0;
     }
     if(ok) {
         rewinddir(d);
@@ -733,6 +754,15 @@ static void schedule_cleanup_restore_locked(int64_t now) {
         break;
     }
 }
+static int pending_blackbox_restore(void) {
+    if(!owned(LC_BB))return 0;
+    if(ctrl_restore_pending)return 1;
+    for(size_t i=0;i<SERVICE_COUNT;++i)if(!strcmp(targets[i].service,LC_BB)){
+        unsigned bit=1u<<i;
+        return !!((ctrl_pending&~ctrl_wanted)&bit);
+    }
+    return 0;
+}
 static void *stop_worker(void *arg) {
     const tg_host *h=arg;
     unsigned read_attempts=0;
@@ -760,6 +790,13 @@ static void *stop_worker(void *arg) {
             release_config(&guard);
             int64_t retry_now=monotonic_ms();
             if(retry_now<0||++read_attempts>=MAX_ATTEMPTS){
+                if(retry_now>=0&&pending_blackbox_restore()){
+                    read_attempts=0;
+                    read_due=retry_now+RESTORE_READ_RETRY_MS;
+                    pthread_mutex_unlock(&ctrl_lock);pthread_mutex_unlock(&maintenance_lock);
+                    TG_LOG(h,TG_WARN,"Blackbox restore config unavailable; retry in one minute");
+                    continue;
+                }
                 ctrl_running=0;pthread_mutex_unlock(&ctrl_lock);pthread_mutex_unlock(&maintenance_lock);
                 TG_LOG(h,TG_WARN,"Control config unavailable; toggle or reload to retry");return NULL;
             }
@@ -858,7 +895,7 @@ static int last_clean;
 static uint64_t last_clean_rev;
 /* /tmp identifies the first mod start of a boot. A durable, revision-bound
  * waiting record identifies an already claimed scheduled cleanup across UI
- * reloads; it must be written before the boot marker. */
+ * reloads. The selection-bound boot counter guards unclaimed one-shots. */
 #ifndef LC_BOOT_MARKER
 #define LC_BOOT_MARKER "/tmp/msx-logcontrol-v040.boot"
 #endif
@@ -880,9 +917,31 @@ static int boot_id(char *id) {
     return 1;
 }
 
+/* Returns 1 for the exact following boot, 0 for the selection boot, and
+ * -1 for a missed or unverifiable boot. Legacy unbound requests fail closed. */
+static int next_boot_match(const lc_snapshot *snap,const char *id) {
+    char v[32],*end;
+    if(strlen(snap->origin)<38||snap->origin[36]!=':')return -1;
+    const char *p=snap->origin;
+    for(size_t i=0;i<36;++i)
+        if((i==8||i==13||i==18||i==23)?p[i]!='-':!isxdigit((unsigned char)p[i]))return -1;
+    p+=37;
+    if(*p<'0'||*p>'9')return -1;
+    errno=0;uintmax_t prior=strtoumax(p,&end,10);
+    if(errno||!prior||prior>=UINT32_MAX||*end!=':')return -1;
+    p=end+1;
+    if(*p<'0'||*p>'9')return -1;
+    errno=0;uintmax_t rev=strtoumax(p,&end,10);
+    if(errno||*end||rev!=snap->clean_rev)return -1;
+    if(!strncmp(snap->origin,id,36))return 0;
+    if(read_switch(TG_PATH_BLACKBOX_BOOT_INDEX,v,sizeof v)<0||!numeric(v))return -1;
+    errno=0;uintmax_t current=strtoumax(v,&end,10);
+    return !errno&&!*end&&current==prior+1?1:-1;
+}
+
 static pthread_mutex_t clean_job_lock=PTHREAD_MUTEX_INITIALIZER;
-static int clean_pending,clean_queued;
-static uint64_t clean_revision;
+static int clean_pending,clean_queued,clean_cancel_pending,clean_initial_unreadable;
+static uint64_t clean_revision,clean_cancel_rev;
 static int64_t clean_due;
 static void *clean_worker(void *arg);
 static void queue_clean_locked(const tg_host *h,int request,uint64_t rev,int64_t now) {
@@ -894,6 +953,21 @@ static void queue_clean_locked(const tg_host *h,int request,uint64_t rev,int64_t
     if(pthread_create(&tid,NULL,clean_worker,(void *)h)){
         clean_pending=0;clean_queued=CLEAN_OFF;TG_LOG(h,TG_WARN,"Cleanup worker creation failed");
     }else pthread_detach(tid);
+}
+/* A lost Now job may be cancelled, never replayed. A newer revision
+ * remains eligible for its own full debounce interval. */
+static void cancel_lost_now_locked(const tg_host *h,const lc_snapshot *snap) {
+    if(!clean_cancel_pending&&!clean_initial_unreadable)return;
+    if(snap->clean==CLEAN_NOW&&
+       (clean_initial_unreadable||snap->clean_rev==clean_cancel_rev)){
+        last_clean=snap->clean;last_clean_rev=snap->clean_rev;
+        clean_queued=CLEAN_OFF;
+        clean_cancel_pending=1;clean_cancel_rev=snap->clean_rev;
+        if(record_cleanup(h,CLEAN_NOW,snap->clean_rev,1,NULL,"cancelled-preflight")){
+            last_clean=CLEAN_OFF;clean_cancel_pending=0;
+        }
+    }else clean_cancel_pending=0;
+    clean_initial_unreadable=0;
 }
 static void observe_clean_locked(const tg_host *h,const lc_snapshot *snap,int64_t now) {
     int changed=last_clean!=snap->clean||last_clean_rev!=snap->clean_rev;
@@ -914,9 +988,21 @@ static void *clean_worker(void *arg) {
         pthread_mutex_lock(&clean_job_lock);
         int64_t now;lc_snapshot snap;
         if(!read_snapshot(h,&snap)||(now=monotonic_ms())<0){
+            if(clean_queued==CLEAN_NOW){clean_cancel_pending=1;clean_cancel_rev=clean_revision;}
             clean_pending=0;clean_queued=CLEAN_OFF;
             pthread_mutex_unlock(&clean_job_lock);pthread_mutex_unlock(&maintenance_lock);
-            TG_LOG(h,TG_WARN,"Cleanup config/clock unavailable; nothing deleted");return NULL;
+            TG_LOG(h,TG_WARN,"Cleanup config/clock unavailable; nothing deleted");
+            /* Retry only the cancellation record, never the lost destructive job. */
+            for(unsigned attempt=0;attempt<MAX_ATTEMPTS;attempt++){
+                pthread_mutex_lock(&clean_job_lock);
+                if(!clean_cancel_pending){pthread_mutex_unlock(&clean_job_lock);break;}
+                if(read_snapshot(h,&snap))cancel_lost_now_locked(h,&snap);
+                int pending=clean_cancel_pending;
+                pthread_mutex_unlock(&clean_job_lock);
+                if(!pending)break;
+                if(attempt+1<MAX_ATTEMPTS)sleep(RETRY_MS/1000);
+            }
+            return NULL;
         }
         observe_clean_locked(h,&snap,now);
         int request=clean_queued;
@@ -927,7 +1013,14 @@ static void *clean_worker(void *arg) {
             clean_queued=CLEAN_OFF;
             run=record_cleanup(h,request,rev,consume,request==CLEAN_NOW?NULL:"waiting","prepared");
             if(run&&consume)last_clean=CLEAN_OFF;
-            if(!run)TG_LOG(h,TG_WARN,"Cleanup request changed or could not be recorded; nothing deleted");
+            if(!run){
+                TG_LOG(h,TG_WARN,"Cleanup request changed or could not be recorded; nothing deleted");
+                if(request==CLEAN_NOW){
+                    clean_cancel_pending=1;clean_cancel_rev=rev;
+                    lc_snapshot current;
+                    if(read_snapshot(h,&current))cancel_lost_now_locked(h,&current);
+                }
+            }
         }
         pthread_mutex_unlock(&clean_job_lock);
         if(run){
@@ -950,7 +1043,12 @@ __attribute__((visibility("default"))) void tg_mod_changed(int what) {
     const tg_host *h=mod_host;
     pthread_mutex_lock(&clean_job_lock);
     lc_snapshot snap;int64_t now;
-    if(read_snapshot(h,&snap)&&(now=monotonic_ms())>=0)observe_clean_locked(h,&snap,now);
+    if(read_snapshot(h,&snap)&&(now=monotonic_ms())>=0){
+        int stale=snap.clean==CLEAN_NOW&&(clean_initial_unreadable||
+                   (clean_cancel_pending&&snap.clean_rev==clean_cancel_rev));
+        cancel_lost_now_locked(h,&snap);
+        if(!stale)observe_clean_locked(h,&snap,now);
+    }
     pthread_mutex_unlock(&clean_job_lock);
     queue_controls(h,0);
 }
@@ -958,8 +1056,13 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *h) {
     char device[PROP_VALUE_MAX]={0};__system_property_get("ro.product.device",device);
     if(strcmp(device,"e3t_zv902"))return 0;
     mod_host=h;
+    (void)lc_health_publish(h,TG_LC_EMMC_LIFE_PATH,TG_LC_EMMC_EOL_PATH);
     lc_snapshot snap;int64_t now;
+    int seen=boot_marker_state();
+    if(seen==0&&!mark_boot())seen=-1;
+    clean_initial_unreadable=1;
     if(read_snapshot(h,&snap)&&(now=monotonic_ms())>=0){
+        clean_initial_unreadable=0;
         last_clean=snap.clean;last_clean_rev=snap.clean_rev;
         const char *interrupted=!strcmp(snap.result,"prepared")?"interrupted-before-delete":
             !strcmp(snap.result,"deleting")?"interrupted-deleting":
@@ -969,7 +1072,6 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *h) {
             if(!record_cleanup(h,-1,0,0,snap.result,interrupted))
                 TG_LOG(h,TG_WARN,"Could not record interrupted cleanup");
         }
-        int seen=boot_marker_state();
         if(seen>=0){
             if(last_clean==CLEAN_NEXT||last_clean==CLEAN_EACH){
                 char id[64],claim[80],suffix[32];
@@ -980,34 +1082,35 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *h) {
                     int waiting=!strcmp(snap.result,"waiting")&&len==36+tail&&
                                 !strcmp(snap.schedule+36,suffix);
                     int same_boot=waiting&&!strcmp(snap.schedule,claim);
-                    if(waiting&&!same_boot&&last_clean==CLEAN_NEXT){
-                        /* Never execute a claimed one-shot on a later boot. */
-                        if(record_cleanup(h,last_clean,last_clean_rev,1,"waiting","cancelled-missed-boot")){
+                    int next=last_clean==CLEAN_NEXT?next_boot_match(&snap,id):0;
+                    if(last_clean==CLEAN_NEXT&&(next<0||(waiting&&!same_boot))){
+                        /* Never execute a one-shot on a later or unverifiable boot. */
+                        if(record_cleanup(h,last_clean,last_clean_rev,1,NULL,"cancelled-missed-boot")){
                             last_clean=CLEAN_OFF;
                             TG_LOG(h,TG_WARN,"Missed one-shot cleanup cancelled; nothing deleted");
                         }else TG_LOG(h,TG_WARN,"Missed cleanup could not be cancelled; nothing deleted");
-                        mark_boot();
-                    }else if(same_boot||(!seen&&record_cleanup_ex(h,last_clean,last_clean_rev,0,NULL,"waiting",claim))){
-                        if(mark_boot()){
+                    }else if ((last_clean==CLEAN_NEXT&&next==1) ||
+                               (last_clean==CLEAN_EACH&&(same_boot||!seen))) {
+                        if(same_boot||record_cleanup_ex(h,last_clean,last_clean_rev,0,NULL,"waiting",claim)){
                             pthread_mutex_lock(&clean_job_lock);
                             queue_clean_locked(h,last_clean,last_clean_rev,now);
                             pthread_mutex_unlock(&clean_job_lock);
-                        }else TG_LOG(h,TG_WARN,"Cleanup boot marker unavailable; nothing deleted");
-                    }else if(!seen){
-                        mark_boot();
-                        TG_LOG(h,TG_WARN,"Cleanup schedule could not be recorded; nothing deleted");
+                        }else TG_LOG(h,TG_WARN,"Cleanup schedule could not be recorded; nothing deleted");
                     }
                 }else{
                     /* Without a boot identity a one-shot cannot be safely
                      * associated with its intended boot. Fail closed. */
-                    if(last_clean==CLEAN_NEXT&&!seen&&
+                    if(last_clean==CLEAN_NEXT&&
                        record_cleanup(h,last_clean,last_clean_rev,1,NULL,"cancelled-no-boot-id"))
                         last_clean=CLEAN_OFF;
-                    mark_boot();
                     TG_LOG(h,TG_WARN,"Cleanup boot identity unavailable; nothing deleted");
                 }
-            }else if(!seen&&mark_boot()&&last_clean==CLEAN_NOW&&
-                     record_cleanup(h,last_clean,last_clean_rev,1,NULL,"cancelled-on-restart"))last_clean=CLEAN_OFF;
+            }else {
+                if(last_clean==CLEAN_NOW){
+                    if(record_cleanup(h,last_clean,last_clean_rev,1,NULL,"cancelled-on-restart"))last_clean=CLEAN_OFF;
+                    else {clean_cancel_pending=1;clean_cancel_rev=last_clean_rev;}
+                }
+            }
         }
     }
     queue_controls(h,1);

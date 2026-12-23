@@ -13,6 +13,7 @@
     "bootmode": "/sys/devices/platform/soc/soc:bootmode/bootmode",
     "aging_state": "/data/dji/amt/state",
     "blackbox_log": "/blackbox/system/system.log",
+    "blackbox_boot_index": "/blackbox/info/boot_index",
     "data_root": "/data/tinkerglass",
     "config": "/data/tinkerglass/config",
     "data": "/data/tinkerglass/data",
