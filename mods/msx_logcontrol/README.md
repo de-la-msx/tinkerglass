@@ -1,4 +1,4 @@
-# LogControl 0.6.3 (bench-use alpha, review revision)
+# LogControl 0.6.4 (bench-use alpha, review revision)
 
 DJI Goggles 3, firmware 01.00.1600 only. AGPL-3.0-or-later.
 The local 0.5.0 build was tested on TinkerGlass 0.4.0; this review revision is
@@ -36,11 +36,14 @@ the estimated remaining health, using the worse of the two JEDEC wear bins,
 and the pre-EOL status. The display is rounded to the upper end of each
 remaining-health interval: 0–10% wear = 100% health, 10–20% wear = 90% health,
 and so on; exhausted lifetime = 0%. This is not a precise remaining lifetime.
-Missing or unsupported values are shown as unknown.
+If only one wear bin is supported, its estimate is shown with “Partial estimate at start”.
+If neither bin is supported, the health value is unknown. An unsupported pre-EOL
+value is shown separately as unknown.
 The readings come from the kernel sysfs attributes once at mod start; no MMC
 commands, polling thread, or additional settings. The existing TinkerGlass
 status protocol writes one small run-directory snapshot per UI start. The status
-is also visible on the goggles' Home page. No web-panel health display is added.
+value and detail are also visible on the goggles' Home page; the pre-EOL tag
+is shown only on the LogControl page. No web-panel health display is added.
 
 ## Idle hardware measurements (local 0.5.0)
 
@@ -59,8 +62,8 @@ active for the stock-state sample. The optimized sample suppressed all 17.
 The initial Blackbox filesystem was 95% full. Reducing redundant writes may
 reduce storage wear, but these samples do not demonstrate eMMC lifetime,
 temperature improvement, zero writes in other conditions, or functional
-compatibility with active PC Display. The new USB-free 0.6.3 revision has not
-yet been tested on hardware.
+compatibility with active PC Display. Version 0.6.3 was installed and started
+on one Goggles 3 with current main; the full hardware validation of 0.6.4 is pending.
 
 ## Cleanup
 
@@ -70,14 +73,20 @@ deadline cancels it. Scheduled cleanup waits at least 18 seconds on the next
 boot. Saving After Next Start atomically binds its revision to the current
 kernel boot ID and DJI decimal boot counter. Only a different boot ID and
 exactly the next counter value authorize it; absence, reset or skipped counter
-values fail closed. Old unbound one-shots are cancelled; select them again.
+values fail closed. This assumes one increment per physical boot of the DJI
+boot counter, including with Blackbox suppression; that assumption still needs
+hardware verification. Old unbound one-shots are cancelled; select them again.
 A durable waiting record binds the scheduled request to the authorized boot
 and revision before the wait begins. A UI restart can resume that same request
 after a fresh 18-second wait. A missed one-shot, even if its first config read
 or waiting claim failed, is cancelled rather than run on a later boot.
 A lost Now request is cancelled on UI restart or recovery from a failed
 preflight, never automatically replayed. A failed initial config read may
-require reselecting Now. Check Logs if configuration is unavailable.
+require reselecting Now. If the first startup configuration read or clock check
+fails, unclaimed After Each Start is skipped for that boot and a warning is logged.
+A persisted same-boot waiting claim can still resume on UI restart. Newly
+selected recurring cleanup waits until the next boot. Check Logs if configuration
+is unavailable.
 One-shot requests are consumed together with a durable phase record under
 the shared configuration lock before execution. The same record advances from
 prepared to deleting to indexes to complete (or a failed stage). On restart a
@@ -97,7 +106,8 @@ restoration marker survives a UI restart. Cleanup restoration failure also
 queues a bounded retry for an owned Blackbox service when suppression is OFF.
 Temporary configuration-read errors retain a recovery obligation, with up to
 three read attempts spaced three seconds apart. A pending owned Blackbox
-restoration continues read-only checks once per minute after those attempts,
+restoration continues read-only retry bursts: after three unsuccessful reads,
+wait one minute before another burst of three reads spaced three seconds apart,
 until a fresh configuration verifies the desired state. No service is started
 using unreadable or stale settings. Other control read failures remain bounded.
 Directory deletion is descriptor-relative and refuses symbolic links. An interrupted cleanup can leave

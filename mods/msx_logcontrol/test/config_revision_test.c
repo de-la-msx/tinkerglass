@@ -57,8 +57,14 @@ int main(int argc,char **argv){
     tgc_join(bootpath,sizeof bootpath,"/blackbox/info","boot_index");
     assert(!setenv("TG_TEST_BOOT_ID","00000000-0000-0000-0000-000000000001",1));
     const char *ck="clean_request",*cv="After Next Start";
-    assert(tgc_cfg_set("msx_logcontrol",1,&ck,&cv,NULL,NULL,0)<0);
+    char bad[128]="sentinel";
+    assert(tgc_cfg_set("msx_logcontrol",1,&ck,&cv,NULL,bad,sizeof bad)<0);
+    assert(errno==EAGAIN&&!bad[0]);
+    const char *unknown="not_a_setting";
+    assert(tgc_cfg_set("msx_logcontrol",1,&unknown,&cv,NULL,bad,sizeof bad)<0);
+    assert(errno==ENOENT&&!strcmp(bad,unknown));
     check("msx_logcontrol","clean_request","Now");
+    check("msx_logcontrol","#lc-rev.clean_request","3");
     assert(!tgc_write_str(bootpath,"127\n"));
     set("msx_logcontrol",ck,cv);
     check("msx_logcontrol","#lc-clean-origin","00000000-0000-0000-0000-000000000001:127:4");

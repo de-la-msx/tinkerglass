@@ -6,7 +6,7 @@
   "sdk": "^1.0.0",
   "id": "msx_logcontrol",
   "name": "LogControl",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "summary": "Independent logging and system service controls for PC Display.",
   "description": "Read-only eMMC health estimate at startup. ON disables the selected service; OFF releases suppression. All controls default OFF. Red services are experimental and may affect display, radio, or device management. KTOP, DDR Trace and ICC Monitor need a power cycle to restore DJI defaults. Each switch applies only after its value is unchanged for three seconds. Failed operations are retried up to three attempts; check Logs for failures. Clean All Logs removes old Blackbox sessions only; shared system/camera logs and the current session are retained.",
   "license": "AGPL-3.0-or-later",

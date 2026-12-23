@@ -366,6 +366,22 @@ int main(void){
     assert(!tg_mod_init(host));pump_controls();assert(clean_created==count&&clean_choice(host)==CLEAN_NEXT);
     new_boot();restart_ui();assert(!tg_mod_init(host));pump_controls();assert(clean_fn);pump_clean();
     assert(clean_choice(host)==CLEAN_OFF);
+    /* An unreadable startup cannot distinguish an existing recurring request
+     * from a newly selected one. Fail closed for this boot and resume next boot. */
+    settings("After Each Start");tg_mod_changed(TG_CHANGED_CONFIG);new_boot();restart_ui();
+    config_unavailable=1;count=clean_created;assert(!tg_mod_init(host));
+    config_unavailable=0;tg_mod_changed(TG_CHANGED_CONFIG);if(ctrl_fn)pump_controls();
+    restart_ui();assert(!tg_mod_init(host));pump_controls();
+    assert(clean_created==count&&clean_choice(host)==CLEAN_EACH);
+    new_boot();restart_ui();assert(!tg_mod_init(host));pump_controls();assert(clean_created==count+1);pump_clean();
+    settings("Off");tg_mod_changed(TG_CHANGED_CONFIG);new_boot();restart_ui();
+    config_unavailable=1;count=clean_created;assert(!tg_mod_init(host));
+    config_unavailable=0;settings("After Each Start");tg_mod_changed(TG_CHANGED_CONFIG);if(ctrl_fn)pump_controls();
+    restart_ui();assert(!tg_mod_init(host));pump_controls();
+    assert(clean_created==count&&clean_choice(host)==CLEAN_EACH);
+    new_boot();restart_ui();assert(!tg_mod_init(host));pump_controls();assert(clean_created==count+1);pump_clean();
+    settings("Off");tg_mod_changed(TG_CHANGED_CONFIG);
+    puts("PASS unreadable startup skips unclaimed recurring cleanup, including newly selected requests; next boot resumes.");
     /* A Now abandoned during the debounce is cancelled, not replayed. */
     settings("Now");tg_mod_changed(TG_CHANGED_CONFIG);assert(clean_fn);
     restart_ui();count=clean_created;assert(!tg_mod_init(host));pump_controls();

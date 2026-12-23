@@ -1059,6 +1059,9 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *h) {
     (void)lc_health_publish(h,TG_LC_EMMC_LIFE_PATH,TG_LC_EMMC_EOL_PATH);
     lc_snapshot snap;int64_t now;
     int seen=boot_marker_state();
+    /* Mark before reading settings: if the first read fails, a later selection
+     * of After Each Start must not be mistaken for an existing boot schedule.
+     * Only a previously persisted same-boot claim may resume. */
     if(seen==0&&!mark_boot())seen=-1;
     clean_initial_unreadable=1;
     if(read_snapshot(h,&snap)&&(now=monotonic_ms())>=0){
@@ -1112,6 +1115,8 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *h) {
                 }
             }
         }
+    }else if(seen==0){
+        TG_LOG(h,TG_WARN,"Startup cleanup configuration or clock unavailable; unclaimed After Each Start skipped for this boot");
     }
     queue_controls(h,1);
     return 0;

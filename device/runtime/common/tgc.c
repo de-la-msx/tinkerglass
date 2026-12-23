@@ -805,7 +805,7 @@ int tgc_cfg_set(const char *mod, int count, const char *const *keys, const char 
         if (changed[i] && !strcmp(keys[i],"clean_request")) {
             clean_changed=1;
             if (!strcmp(val[i],"After Next Start") && !cleanup_origin(origin,revision[i]+1)) {
-                if (bad) snprintf(bad,badn,"%s",keys[i]);
+                /* Known setting: unavailable boot origin is a save failure, not an unknown key. */
                 close(lfd); errno=EAGAIN; return -1;
             }
         }

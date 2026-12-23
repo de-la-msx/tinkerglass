@@ -358,19 +358,22 @@ MiB eMMC block writes in 120 s. With all 17 components suppressed: 265.0 MiB RAM
 used, 7.61% CPU, zero recorded block writes during the 120 s interval. These are
 short samples, not proof of flash endurance, temperature improvement or zero
 writes in normal use. Active PC Display, all stock functions and Windows
-Assistant compatibility are not established. The proposed 0.6.3 revision leaves
+Assistant compatibility are not established. The proposed 0.6.4 revision leaves
 USB untouched, tracks per-setting changes in one atomic configuration save,
 verifies operations and bounds retries, and records the cleanup phase before
 destructive actions. Scheduled work resumes only for the same boot and request
 revision; a selection-bound stock boot counter also prevents late unclaimed
 one-shots from running. Lost Now requests are cancelled. Unreadable settings
 cannot authorize service restoration; pending owned Blackbox restores retry
-config reads once per minute after the initial bounded attempts. Session
+config reads in bursts of three at three-second intervals, separated by one-minute
+waits. Unclaimed recurring cleanup is skipped if its first startup read fails.
+The stock boot counter assumption still requires hardware verification. Session
 deletion uses directory descriptors and does not traverse symlinks.
 Destructive cleanup interruption is reported, not automatically replayed or rolled back. It has native host tests, including the shared settings
-writer, but has not yet been built or tested on goggles with current main.
+writer. Version 0.6.3 was installed and started on one device with current main;
+0.6.4 hardware validation is pending.
 
-LogControl 0.6.3 reads the standard eMMC lifetime and pre-EOL sysfs attributes
+LogControl 0.6.4 reads the standard eMMC lifetime and pre-EOL sysfs attributes
 once at mod initialization; it does not send MMC commands. Health is the
 upper end of the remaining-health interval (100%, 90%, etc.), not an exact
 lifetime prediction. The status card uses

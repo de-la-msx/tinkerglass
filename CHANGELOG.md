@@ -8,7 +8,7 @@ Newest first.
 
 ### Experimental mods
 
-- LogControl 0.6.3 (Goggles 3 only, optional bench-use alpha): independent service and trace suppression,
+- LogControl 0.6.4 (Goggles 3 only, optional bench-use alpha): independent service and trace suppression,
   a three-second revision-tracked stability window per control, verified service
   dispatch with bounded retries, and conservative old Blackbox session cleanup
   with a durable interruption record. Cleanup restoration respects the current
@@ -17,6 +17,9 @@ Newest first.
   lost Now requests are cancelled, and owned Blackbox restoration retries
   unreadable settings at a reduced cadence. Session deletion uses directory
   descriptors and refuses symbolic links. Host tests probe compiler flags.
+  Boot-origin save refusals report a save error, not an unknown setting; the
+  web cleanup selector reads back the persisted choice. Unclaimed recurring
+  cleanup skips a boot with unreadable startup settings and logs a warning.
   A read-only eMMC health percentage (10% steps) and pre-EOL status card
   appears above the controls, sampled once at mod start.
   USB management remains entirely with tinkerglass. Settings 1.6.2 distinguishes logging controls

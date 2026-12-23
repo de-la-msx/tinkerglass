@@ -66,12 +66,34 @@
   const only = (keys: string[]) => Object.fromEntries(keys.map((k) => [k, stored(values[k])]));
   // a live setting (the mod picks it up by itself) is saved at once, on its own; the others wait
   // for Save. Each save sends only its keys: the goggles merge them with the rest.
+  let cleanupEdit = 0;
   const edit = (key: string, v: Value, commit = true) => {
     values[key] = v;
     if (manifest?.config?.[key]?.live) {
       if (!commit) return;
       changed = changed.filter((k) => k !== key);
-      void app.setConfig(id, only([key]));
+      if (id === "msx_logcontrol" && key === "clean_request") {
+        // A boot-origin refusal does not emit a config-change event. Always
+        // read back the persisted choice, not the optimistic picker value.
+        const request = ++cleanupEdit;
+        const g = app.g;
+        const mod = id;
+        const schema = manifest;
+        void app.setConfig(mod, only([key])).then(async () => {
+          if (request !== cleanupEdit || app.g !== g || id !== mod || !g || !schema) return;
+          try {
+            const c = await g.getConfig(mod);
+            if (request !== cleanupEdit || app.g !== g || id !== mod) return;
+            const fresh = parseConfig(schema, Object.entries(c).map(([k, v]) => `${k}=${v}`).join("\n"));
+            values[key] = savedValues[key] = fresh[key];
+          } catch {
+            if (request !== cleanupEdit || app.g !== g || id !== mod) return;
+            const confirmed = savedValues[key];
+            if (confirmed !== undefined) values[key] = confirmed;
+            if (!app.error) app.error = "Cleanup setting could not be verified; refresh before retrying.";
+          }
+        });
+      } else void app.setConfig(id, only([key]));
     } else if (!changed.includes(key)) changed = [...changed, key];
   };
   const save = () => {
