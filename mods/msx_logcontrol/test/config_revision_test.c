@@ -46,9 +46,10 @@ int main(int argc,char **argv){
     check("msx_logcontrol","#lc-rev.clean_request","3");
     tgc_join(path,sizeof path,TG_PATH_CONFIG,"msx_logcontrol.conf");
     assert(tgc_read(path,text,sizeof text)>0);
-    strcat(text,"#lc-clean-state=running\n");assert(!tgc_write_str(path,text));
+    strcat(text,"#lc-clean-state=waiting\n#lc-clean-schedule=00000000-0000-0000-0000-000000000001:2:3\n");assert(!tgc_write_str(path,text));
     set("msx_logcontrol","disable_log_kernel","0");
-    check("msx_logcontrol","#lc-clean-state","running");
+    check("msx_logcontrol","#lc-clean-state","waiting");
+    check("msx_logcontrol","#lc-clean-schedule","00000000-0000-0000-0000-000000000001:2:3");
     check("msx_logcontrol","#lc-rev.disable_log_kernel","2");
     set("example","on","1");
     tgc_join(path,sizeof path,TG_PATH_CONFIG,"example.conf");

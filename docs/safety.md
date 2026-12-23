@@ -358,9 +358,10 @@ MiB eMMC block writes in 120 s. With all 17 components suppressed: 265.0 MiB RAM
 used, 7.61% CPU, zero recorded block writes during the 120 s interval. These are
 short samples, not proof of flash endurance, temperature improvement or zero
 writes in normal use. Active PC Display, all stock functions and Windows
-Assistant compatibility are not established. The proposed 0.6.1 revision leaves
+Assistant compatibility are not established. The proposed 0.6.2 revision leaves
 USB untouched, tracks per-setting changes in one atomic configuration save,
 verifies operations and bounds retries, and records the cleanup phase before
-destructive actions. Cleanup interruption is reported, not automatically
-replayed or rolled back. It has native host tests, including the shared settings
+destructive actions. Scheduled work resumes only for the same boot and request
+revision; missed one-shots are cancelled. Configuration-read recovery is bounded.
+Destructive cleanup interruption is reported, not automatically replayed or rolled back. It has native host tests, including the shared settings
 writer, but has not yet been built or tested on goggles with current main.
